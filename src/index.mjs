@@ -296,8 +296,8 @@ class WeixinBot {
         ackAfterHandle: Boolean(this.inboundHandler),
         onMessage: (raw, id) => this._handleInbound(raw, id),
         onHealthy: info => this._emitter.emit("recovered", info),
-        onError: async err => {
-          await this._emitter.emit("error", err);
+        onError: async (err, info) => {
+          await this._emitter.emit("error", err, info);
           if (err.errcode === -14 || err.ret === -14 || err.isStaleToken || err.message?.includes("session expired")) await this._emitter.emit("session-expired", accountId);
         },
       });
@@ -383,10 +383,7 @@ class WeixinBot {
       }
     }
 
-    if (msg.messageId && this._quoteStore) {
-      try { await this._quoteStore.put({ accountId, conversationId: msg.groupId || msg.fromUserId, messageId: String(msg.messageId), direction: "inbound", body: msg.commandText, sourceMediaPath: msg.mediaPath, mediaMime: msg.mediaType, mediaName: msg.fileName }); }
-      catch (err) { log.warn("inbound quote cache failed", { err: err.name }); }
-    }
+    await this._cacheInbound(msg);
     // Durable consumer failures must propagate to the poller; observers remain best effort.
     if (this.inboundHandler) await this.inboundHandler(msg);
     // 按类型分发
@@ -402,10 +399,25 @@ class WeixinBot {
     else if (msg.text && !msg.mediaItem) await this._emitter.emit("text", msg);
   }
 
+  async _cacheInbound(msg) {
+    const { accountId } = msg;
+    if (msg.messageId && this._quoteStore) {
+      try { await this._quoteStore.put({ accountId, conversationId: msg.groupId || msg.fromUserId, messageId: String(msg.messageId), direction: "inbound", body: msg.commandText, sourceMediaPath: msg.mediaPath, mediaMime: msg.mediaType, mediaName: msg.fileName }); }
+      catch (err) { log.warn("inbound quote cache failed", { err: err.name }); }
+    }
+  }
+
+  /** Download an attachment accepted by the durable consumer, also restoring its quote cache. */
+  async downloadInboundMedia(msg, stagingDir) {
+    await this._downloadInboundMedia(msg, stagingDir);
+    if (!msg.mediaPath) throw new Error("附件缺少下载信息");
+    await this._cacheInbound(msg);
+  }
+
   /**
    * 下载入站媒体到本地，填充 msg.mediaPath / msg.mediaType。
    */
-  async _downloadInboundMedia(msg) {
+  async _downloadInboundMedia(msg, stagingDir) {
     const item = msg.mediaItem;
     const value = item?.image_item || item?.voice_item || item?.file_item || item?.video_item;
     if (!value?.media) return;
@@ -431,7 +443,7 @@ class WeixinBot {
       if (value.text) msg.voiceText = value.text;
     }
     const cacheable = this._quoteStore && buf.length <= this._quoteStore.policy.maxSingleMediaBytes;
-    const dir = this.inboundMediaDir || (cacheable ? resolveQuoteMediaDirectory(msg.accountId) : defaultInboundMediaDir());
+    const dir = this.inboundMediaDir || (cacheable ? resolveQuoteMediaDirectory(msg.accountId) : stagingDir || defaultInboundMediaDir());
     msg.mediaPath = await saveBufferToFile(buf, dir, { ext, prefix: "wx-media", originalFilename: value.file_name });
     msg.mediaType = mime; msg.mediaBuffer = buf;
   }
@@ -444,7 +456,7 @@ class WeixinBot {
    * 发送纯文本。
    * contextToken 缺省时自动从内存缓存取（基于 accountId + to）。
    */
-  async sendText({ to, text, contextToken, accountId, timeoutMs, runId, signal, clientId } = {}) {
+  async sendText({ to, text, verbatim, contextToken, accountId, timeoutMs, runId, signal, clientId } = {}) {
     const acc = this._account(accountId);
     assertSessionActive(acc.accountId);
     const ctx = contextToken ?? getContextToken(acc.accountId, to);
@@ -452,7 +464,7 @@ class WeixinBot {
       baseUrl: acc.baseUrl,
       token: acc.token,
       to,
-      text,
+      text, verbatim,
       contextToken: ctx,
       timeoutMs, runId, signal, clientId, onSent: record => this._cacheSent(acc, to, record),
       routeTag: this.routeTag,
@@ -484,14 +496,14 @@ class WeixinBot {
   sendVideoFile(opts = {}) { return this._sendUploadedMedia({ ...opts, kind: "video" }); }
   sendFileAttachment(opts = {}) { return this._sendUploadedMedia({ ...opts, kind: "file" }); }
   sendVoiceFile(opts = {}) { return this._sendUploadedMedia({ ...opts, kind: "voice" }); }
-  async _sendUploadedMedia({ to, filePath, text, contextToken, accountId, timeoutMs, kind, runId, signal, sampleRate, playtime }) {
+  async _sendUploadedMedia({ to, filePath, text, contextToken, accountId, timeoutMs, kind, runId, clientId, signal, sampleRate, playtime }) {
     const acc = this._account(accountId);
     assertSessionActive(acc.accountId);
     const ctx = contextToken ?? getContextToken(acc.accountId, to);
     const opts = { baseUrl: acc.baseUrl, token: acc.token, routeTag: this.routeTag, timeoutMs, signal };
     const uploader = { image: uploadImage, video: uploadVideo, voice: uploadVoice, file: uploadFileAttachment }[kind];
     const uploaded = await uploader({ filePath, toUserId: to, opts, cdnBaseUrl: this.cdnBaseUrl });
-    const sendArgs = { ...opts, to, text, uploaded, contextToken: ctx, runId, sampleRate, playtime, sourceMediaPath: filePath, onSent: record => this._cacheSent(acc, to, record) };
+    const sendArgs = { ...opts, to, text, uploaded, contextToken: ctx, runId, clientId, sampleRate, playtime, sourceMediaPath: filePath, onSent: record => this._cacheSent(acc, to, record) };
     const sender = { image: _sendImage, video: _sendVideo, voice: _sendVoice, file: _sendFile }[kind];
     return sender({ ...sendArgs, fileName: path.basename(filePath) });
   }

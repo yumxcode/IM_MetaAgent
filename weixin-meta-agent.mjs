@@ -6,10 +6,11 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { WeixinBot, log } from './src/index.mjs';
 import { resolveStateDir } from './src/util.mjs';
-import { RuntimeAdapter, ASSISTANT_SYSTEM_PROMPT } from './src/runtime-adapter.mjs';
+import { RuntimeAdapter, assistantSystemPrompt } from './src/runtime-adapter.mjs';
 import { resolveRuntimeCli } from './src/runtime-cli.mjs';
 import { TalkHost, probeServe } from './src/talk-host.mjs';
 import { parseRoots, displayPath } from './src/workspaces.mjs';
+import { DEFAULT_AUTO_TIMEOUT, DEFAULT_DAILY_BUDGET, DEFAULT_QUEUE_LIMIT, runAllowance } from './src/resource-limits.mjs';
 import { PersonalAgent } from './src/personal-agent.mjs';
 import { createTasksAgenticConsole, TASKS_HELP } from './src/tasks-agentic.mjs';
 import { createHumanTasks, loadHumanDefaultRecipient, loadHumanRoutes } from './src/human-tasks.mjs';
@@ -17,6 +18,8 @@ import { COMMAND_HELP } from './src/message-trigger.mjs';
 import { installGracefulShutdown } from './src/process-guard.mjs';
 import { AlertNotifier, ConnectionMonitor } from './src/alerts.mjs';
 import { loadState } from './src/durable-store.mjs';
+import { collectStores, writeExport } from './src/export.mjs';
+import { archiveFile, readArchive } from './src/task-store.mjs';
 
 function positive(value, fallback) { const n = Number(value); return Number.isFinite(n) && n > 0 ? n : fallback; }
 /** Positive number, or undefined when unset/invalid (the runtime default then applies). */
@@ -44,15 +47,27 @@ export function describeRuntimeCli(env = process.env) {
 }
 /** Non-negative number where an explicit 0 disables the feature. */
 function nonNegative(value, fallback) { if (value === undefined || value === '') return fallback; const n = Number(value); return Number.isFinite(n) && n >= 0 ? n : fallback; }
+function resourceSetting(raw, fallback, integer = false) {
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || (integer && !Number.isSafeInteger(n)))
+    throw new Error(`资源限额配置无效：${raw}`);
+  return n;
+}
 export function loadConfig(env = process.env) {
   return { allowFrom: (env.WEIXIN_ALLOW_FROM || '').split(',').map(s => s.trim()).filter(Boolean),
     groupTrigger: env.WEIXIN_GROUP_TRIGGER || 'off', maxConcurrent: Math.floor(positive(env.META_AGENT_MAX_CONCURRENT, 2)),
     // Unset limits = meta-agent defaults. These are forwarded as --max-turns / --max-budget-usd only when set.
     autoMaxTurns: optionalPositive(env.META_AGENT_AUTO_MAX_TURNS, true), autoMaxBudgetUsd: optionalPositive(env.META_AGENT_AUTO_MAX_BUDGET_USD),
     talkMaxTurns: optionalPositive(env.META_AGENT_TALK_MAX_TURNS, true), talkMaxBudgetUsd: optionalPositive(env.META_AGENT_TALK_MAX_BUDGET_USD),
-    timeoutMs: Math.max(0, Number(env.META_AGENT_TIMEOUT_MS) || 0),
+    timeoutMs: nonNegative(env.META_AGENT_TIMEOUT_MS, DEFAULT_AUTO_TIMEOUT),
+    dailyBudgetUsd: resourceSetting(env.IM_DAILY_BUDGET_USD, DEFAULT_DAILY_BUDGET),
+    maxQueued: resourceSetting(env.IM_MAX_QUEUED, DEFAULT_QUEUE_LIMIT, true),
+    opsMaxBudgetUsd: optionalPositive(env.META_AGENT_TASKS_MAX_BUDGET_USD),
     talkTimeoutMs: nonNegative(env.META_AGENT_TALK_TIMEOUT_MS, 15 * 60 * 1000),
     retentionDays: nonNegative(env.IM_RETENTION_DAYS, 7),
+    // Ended work tasks move to task-archive.jsonl after this many days (read-only there; 0 keeps them all).
+    taskArchiveDays: nonNegative(env.IM_TASK_ARCHIVE_DAYS, 30),
     // Isolated task folders hold deliverables; removing them after retention is opt-in.
     pruneTaskWorkspaces: env.IM_PRUNE_TASK_WORKSPACES === 'true',
     decisionPollMs: nonNegative(env.META_AGENT_DECISION_POLL_MS, 120000),
@@ -60,6 +75,12 @@ export function loadConfig(env = process.env) {
     sendFileMaxBytes: Math.floor(positive(env.IM_SEND_FILE_MAX_MB, 25) * 1024 * 1024),
     talkServe: env.IM_TALK_SERVE !== 'false', talkMaxConcurrent: Math.floor(positive(env.META_AGENT_TALK_MAX_CONCURRENT, 2)),
     slowNoticeMs: nonNegative(env.IM_SLOW_NOTICE_MS, 20000), typing: env.IM_TYPING !== 'false',
+    // Unfinished-work ledger: cut-off chat turns become T# items resumed with "继续" (opt-in while new).
+    followups: env.IM_FOLLOWUP_ENABLED === 'true',
+    // The user's own todos (待办, /todo, 待整理), kept by IM (opt-in while new).
+    todos: env.IM_TODO_ENABLED === 'true',
+    // Daily reminder time (HH:mm, owner's time zone; "off" disables). Part of the todo feature.
+    briefTime: env.IM_BRIEF_TIME ?? '08:30',
     ...(() => { const { roots, problems } = parseRoots(env.IM_WORKSPACE_ROOTS); return { workspaceRoots: roots, workspaceRootProblems: problems }; })(),
     workspaceScanDepth: Math.min(4, Math.floor(positive(env.IM_WORKSPACE_SCAN_DEPTH, 2))) };
 }
@@ -67,8 +88,9 @@ export function loadConfig(env = process.env) {
 export function serveLaunch(cfg, adapter, root) {
   const settings = adapter.settings('talk');
   const hostTools = path.join(root, 'serve', 'host-tools.json');
-  const args = ['--mode', 'simple_auto', '--yes', '--session-dir', path.join(root, 'runtime-sessions'), '--host-tools', hostTools, '--system', ASSISTANT_SYSTEM_PROMPT,
-    ...(cfg.talkMaxTurns ? ['--max-turns', String(cfg.talkMaxTurns)] : []), ...(cfg.talkMaxBudgetUsd ? ['--max-budget-usd', String(cfg.talkMaxBudgetUsd)] : [])];
+  const budget = runAllowance(cfg, 'talk');
+  const args = ['--mode', 'simple_auto', '--yes', '--session-dir', path.join(root, 'runtime-sessions'), '--host-tools', hostTools, '--system', assistantSystemPrompt({ followups: cfg.followups, todos: cfg.todos }),
+    ...(cfg.talkMaxTurns ? ['--max-turns', String(cfg.talkMaxTurns)] : []), ...(budget ? ['--max-budget-usd', String(budget)] : [])];
   const env = { ...adapter.env, ...(settings.profile ? { META_AGENT_CONFIG_FILE: settings.profile } : {}), ...(settings.runtimeDir ? { META_AGENT_RUNTIME_DIR: settings.runtimeDir } : {}) };
   return { bin: settings.bin, args, env, hostTools };
 }
@@ -76,6 +98,22 @@ export function setupLogFile(env = process.env, projectDir = path.dirname(fileUR
   const file = env.IM_LOG_FILE?.trim();
   if (!file || file === 'stderr') return null;
   return log.useFile(path.resolve(projectDir, file), { maxBytes: positive(env.IM_LOG_MAX_MB, 10) * 1024 * 1024, keep: Math.floor(positive(env.IM_LOG_FILES, 5)) });
+}
+/** --export [dir]: read-only copy of todos and work tasks (with the archive); safe while the bot runs. */
+export function exportCommand(args, stateDir, { now = Date.now(), out = console.log } = {}) {
+  const at = args.indexOf('--export');
+  if (at < 0) return false;
+  const root = path.join(stateDir, 'personal-agent');
+  const state = loadState(root);
+  const zones = [...new Set(Object.values(state.notificationPreferences || {}).map(p => p?.timeZone).filter(Boolean))];
+  const timeZone = zones.length === 1 ? zones[0] : Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const arg = args[at + 1] && !args[at + 1].startsWith('--') ? args[at + 1] : null;
+  const stampText = new Date(now).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 13);
+  const dir = path.resolve(arg || `im-export-${stampText}`);
+  const stores = collectStores(state, readArchive(archiveFile(root)));
+  const files = writeExport(dir, stores, { now, timeZone });
+  out(`已导出 ${stores.todos.length} 条待办、${stores.tasks.length} 个工作任务（含 ${stores.tasks.filter(t => t.archived).length} 个已归档）、${stores.followups.length} 条没做完的事：\n${files.join('\n')}`);
+  return true;
 }
 function ownerCommand(args, stateDir, cfg) {
   const root = path.join(stateDir, 'personal-agent');
@@ -94,7 +132,7 @@ function ownerCommand(args, stateDir, cfg) {
       if (!userId || userId.startsWith('--')) throw new Error('用法：--bind-owner <微信用户ID>');
       app.bindOwner(userId, 'cli'); console.log(`已绑定主人：${userId}`);
     } else if (args.includes('--reset-owner')) {
-      app.store.update(state => { delete state.owner; delete state.ownerAmbiguous; });
+      app.store.update(state => { delete state.owner; delete state.ownerAmbiguous; state.ownerMigrationDone = true; });
       console.log('已解除主人绑定；下一位私聊者将成为主人。');
     } else console.log(JSON.stringify(app.prune({ dryRun: args.includes('--dry-run') }), null, 2));
   } finally { app.store.close(); }
@@ -113,8 +151,9 @@ function makeHuman(bot, adapter, stateDir, cfg) {
 export async function main(args = process.argv.slice(2)) {
   const cfg = loadConfig(), stateDir = stateDirectory(), adapter = new RuntimeAdapter();
   if (args.includes('--help') || args.includes('-h')) {
-    console.log(`微信个人智能体\n${COMMAND_HELP}\n\n${TASKS_HELP}\n\n本机命令：--login、--accounts、--check、--tasks-check、--human-check、--alert-test、--owner、--bind-owner <ID>、--reset-owner、--prune [--dry-run]`); return;
+    console.log(`微信个人智能体\n${COMMAND_HELP}\n\n${TASKS_HELP}\n\n本机命令：--login、--accounts、--check、--tasks-check、--human-check、--alert-test、--owner、--bind-owner <ID>、--reset-owner、--prune [--dry-run]、--export [目录]`); return;
   }
+  if (exportCommand(args, stateDir)) return;
   if (ownerCommand(args, stateDir, cfg)) return;
   const alerts = new AlertNotifier({ stateFile: path.join(stateDir, 'personal-agent-alerts.json') });
   if (args.includes('--alert-test')) {
@@ -151,7 +190,7 @@ async function accountCommand(args, bot, adapter, stateDir, cfg) {
 }
 async function runService({ cfg, stateDir, adapter, alerts }) {
   let app;
-  const bot = new WeixinBot({ inboundHandler: msg => app.accept(msg) });
+  const bot = new WeixinBot({ autoDownloadMedia: false, inboundHandler: msg => app.accept(msg) });
   const ready = await adapter.check('auto');
   if (!ready.ok) throw new Error(`meta-agent 不可用：${ready.reason || ready.code}`);
   const talkReady = await adapter.check('talk'); await adapter.check('tasks');
@@ -167,7 +206,7 @@ async function runService({ cfg, stateDir, adapter, alerts }) {
   log.info(`meta-agent：${runtimeCli.cli}（${runtimeCli.bin}），模型配置 ${runtimeCli.profile}；auto、聊天助手、tasks、人工工单统一使用`);
   for (const problem of runtimeCli.problems) log.warn(problem);
   const deprecated = deprecatedLimitKeys();
-  if (deprecated.length) log.warn(`${deprecated.join('、')} 已停用并被忽略：auto 与 talk 默认使用 meta-agent 自身的轮数/预算；如需限制，改用 META_AGENT_AUTO_MAX_TURNS / META_AGENT_AUTO_MAX_BUDGET_USD / META_AGENT_TALK_MAX_TURNS / META_AGENT_TALK_MAX_BUDGET_USD。`);
+  if (deprecated.length) log.warn(`${deprecated.join('、')} 已停用并被忽略：每个执行的轮数和单次预算请使用 META_AGENT_AUTO_MAX_TURNS / META_AGENT_AUTO_MAX_BUDGET_USD / META_AGENT_TALK_MAX_TURNS / META_AGENT_TALK_MAX_BUDGET_USD。`);
   if (!cfg.allowFrom.length) log.info(app.store.state.owner ? `仅主人可用：${app.store.state.owner.userId}` : '未设置 WEIXIN_ALLOW_FROM：首位私聊者将被绑定为主人');
   let human;
   try {

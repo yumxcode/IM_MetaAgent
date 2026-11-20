@@ -231,13 +231,13 @@ export function apiGet({ baseUrl, path, endpoint = path, token, timeoutMs = DEFA
   return fetchJson({ baseUrl, endpoint, method: "GET", timeoutMs, label, headers, signal, abortSignal });
 }
 
-/** Internal timeout and external stop are normal long-poll control flow. */
+/** Only an explicit stop is an empty result. A local deadline has no server response. */
 export async function getUpdates({ baseUrl, token, getUpdatesBuf = "", get_updates_buf, timeoutMs = DEFAULT_LONG_POLL_TIMEOUT_MS, routeTag, signal, abortSignal } = {}) {
   const buf = get_updates_buf ?? getUpdatesBuf;
   try {
     return await apiPost({ baseUrl, endpoint: "ilink/bot/getupdates", body: { get_updates_buf: buf }, token, timeoutMs, label: "getUpdates", routeTag, signal, abortSignal });
   } catch (err) {
-    if (err instanceof WeixinTimeoutError || err?.name === "AbortError") {
+    if (err?.name === "AbortError" && (abortSignal ?? signal)?.aborted) {
       log.debug("getUpdates: long-poll ended without messages");
       return { ret: 0, msgs: [], get_updates_buf: buf };
     }

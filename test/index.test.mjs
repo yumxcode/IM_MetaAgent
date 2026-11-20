@@ -341,3 +341,10 @@ test("default account follows the latest successful login while explicit selecti
   instance.setDefaultAccount(ACCOUNT);
   assert.equal(instance.getDefaultAccount(), ACCOUNT);
 });
+
+test('verbatim notebook text reaches WeChat without Markdown conversion', async t => {
+  const calls = fakeSend(t), instance = bot({ quoteCache: { enabled: false } });
+  const text = 'I1 · **原文**\n![草图](example.png)';
+  await instance.sendText({ to: USER, contextToken: 'ctx', text, verbatim: true });
+  assert.equal(calls[0].msg.item_list[0].text_item.text, text);
+});

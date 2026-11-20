@@ -196,7 +196,7 @@ export class ConnectionMonitor {
   }
   attach(bot) {
     bot.on('session-expired', accountId => this.onExpired(accountId));
-    bot.on('error', error => this.onError(error));
+    bot.on('error', (error, info) => this.onError(error, info));
     bot.on('recovered', info => this.onRecovered(info));
     return this;
   }
@@ -206,13 +206,14 @@ export class ConnectionMonitor {
     this.alerts.send(`微信登录已失效（账号 ${accountId}，errcode -14）。机器人已暂停收发消息，待发送的回复会保留。\n请在运行机器人的电脑上执行：npm run agent:login 重新扫码；登录后会自动恢复，无需重启。`,
       { key: `expired:${accountId}`, minIntervalMs: 6 * 60 * 60 * 1000 });
   }
-  onError(error) {
+  onError(error, { phase, since } = {}) {
     if (error?.errcode === -14 || error?.ret === -14) return;
-    this.failingSince ??= this.now();
+    this.failingSince ??= since ?? this.now();
     const downMs = this.now() - this.failingSince;
     if (downMs < this.offlineAfterMs || this.alerted.has('offline')) return;
     this.alerted.add('offline');
-    this.alerts.send(`微信消息轮询已连续失败 ${Math.round(downMs / 60000)} 分钟：${String(error?.message || error).slice(0, 200)}\n可能是网络/DNS 中断。恢复后会再通知。`,
+    const operation = phase === 'inbox' ? '微信已连接，但收件处理或游标保存' : '微信消息轮询';
+    this.alerts.send(`${operation}已连续失败 ${Math.round(downMs / 60000)} 分钟：${String(error?.message || error).slice(0, 200)}\n${phase === 'inbox' ? '请检查本机存储和收件日志。' : '请检查网络连接。'}恢复后会再通知。`,
       { key: 'offline', minIntervalMs: 60 * 60 * 1000 });
   }
   onRecovered(info = {}) {

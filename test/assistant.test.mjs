@@ -64,6 +64,7 @@ function fixture(t, { cfg = {}, roots = [] } = {}) {
 
 test('chat turns run on the resident assistant, show typing, resume the session and deliver outbox files', async t => {
   const f = fixture(t);
+  f.app.store.update(state => { state.notificationPreferences[f.owner] = { timeZone: 'UTC' }; });
   const turn = await f.say('你好');
   assert.equal(f.launches.length, 0, 'no worker process for a chat turn');
   const execution = f.app.store.state.executions[turn.request.id];
@@ -79,6 +80,28 @@ test('chat turns run on the resident assistant, show typing, resume the session 
   await f.app.flushOutbox(); assert.equal(path.basename(f.files[0].filePath), '1-summary.txt');
   const second = await f.say('继续');
   assert.equal(second.request.sessionId, 'chat-session'); assert.equal(second.request.workspace, turn.request.workspace);
+});
+
+test('replies are sent as WeChat plain text: no #, ** or tables reach the user', async t => {
+  const f = fixture(t);
+  const turn = await f.say('A5 怎么样');
+  await f.answer(turn, { text: '## 进展\n**v6 在跑**，已越过死亡窗口。\n\n| 指标 | 值 |\n|---|---|\n| 速度 | 0.56 m/s |\n\n- 预算余量不多' });
+  assert.deepEqual(f.texts(), ['▎进展\nv6 在跑，已越过死亡窗口。\n\n• 速度：0.56 m/s\n\n• 预算余量不多']);
+});
+
+test('"正在处理，稍等…" is sent only when WeChat is not showing "正在输入"', async t => {
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const typing = fixture(t, { cfg: { slowNoticeMs: 30 } });
+  const a = await typing.say('慢一点的问题');
+  await wait(120);
+  assert.deepEqual(typing.texts(), [], 'typing indicator shown: no extra message');
+  await typing.answer(a);
+  const plain = fixture(t, { cfg: { slowNoticeMs: 30 } });
+  plain.app.bot.typing = undefined;
+  const b = await plain.say('慢一点的问题');
+  await wait(120);
+  assert.deepEqual(plain.texts(), ['正在处理，稍等…']);
+  await plain.answer(b);
 });
 
 test('/auto 目标 asks the assistant to settle the folder and propose; it never starts work by itself', async t => {
@@ -98,14 +121,14 @@ test('a proposal starts work only after the user confirms, in the confirmed fold
   const proposed = await f.tool(turn, 'task_propose', { goal: '修复登录', workspace: path.join(dirs.roots, 'wechat-bot'), alternatives: [path.join(dirs.roots, 'notes')], reason: 'README 写的是微信机器人' });
   assert.equal(proposed.isError, false); assert.match(proposed.content, /P1/);
   await f.answer(turn, { text: '我已发出确认，回复“确认”即可开始。' });
-  const card = f.texts().find(text => text.startsWith('【P1·确认】'));
+  const card = f.texts().find(text => text.startsWith('📝 P1 待确认 · 启动新任务'));
   assert.match(card, /目标：修复登录/); assert.match(card, /wechat-bot（git main/); assert.match(card, /2\. .*notes/);
   assert.equal(Object.keys(f.app.store.state.tasks).length, 0, 'nothing runs before the user answers');
   f.app.accept(f.msg('确认')); await f.app.tick();
   const task = f.app.store.state.tasks.A1;
   assert.equal(task.workspace, path.join(dirs.roots, 'wechat-bot')); assert.equal(task.goal, '修复登录');
   assert.equal(f.launches.length, 1); assert.equal(JSON.parse(fs.readFileSync(path.join(f.launches[0], 'request.json'))).workspace, task.workspace);
-  assert.ok(f.texts().some(text => text.startsWith('【A1·已开始】修复登录')));
+  assert.ok(f.texts().some(text => text.startsWith('▶️ A1 已开始 · 修复登录\n目标：修复登录')));
   assert.equal(f.app.store.state.lastWorkspace[f.owner], task.workspace);
   f.app.accept(f.msg('确认')); await f.app.tick(); await f.app.tick();
   assert.equal(Object.keys(f.app.store.state.tasks).length, 1, 'a repeated confirmation does not start a second task');
@@ -180,7 +203,7 @@ test('quoted notices route back to their task, and notices reach the assistant o
   });
   await f.app.tick();
   const first = await f.say('刚才的提醒推迟一小时');
-  assert.match(first.request.prompt, /\[期间发给用户的通知，供参考\][\s\S]*【A1·结果】[\s\S]*【R1·提醒】交周报[\s\S]*\[用户消息\]\n刚才的提醒推迟一小时/);
+  assert.match(first.request.prompt, /\[期间发给用户的通知，供参考\][\s\S]*【A1·结果】[\s\S]*⏰ R1 提醒 交周报[\s\S]*\[用户消息\]\n刚才的提醒推迟一小时/);
   await f.answer(first);
   const second = await f.say('谢谢');
   assert.doesNotMatch(second.request.prompt, /期间发给用户的通知/);
@@ -192,35 +215,39 @@ test('quoted notices route back to their task, and notices reach the assistant o
   assert.match(byText.request.prompt, /\[用户引用的任务\]\nA1/, 'a quote without the tag is matched by its text');
   await f.answer(byText);
   assert.equal(REF_TAG.exec('【待决策 A12】')[1], 'A12'); assert.equal(REF_TAG.exec('【R3·定时】')[1], 'R3');
+  // New-style headers route the same way.
+  const headed = await f.say('这个呢', { quoteContext: '[引用: ✅ A1 本轮完成 · 生成周报]' });
+  assert.match(headed.request.prompt, /\[用户引用的任务\]\nA1/);
+  await f.answer(headed);
 });
 
-test('task tools only touch the owner\'s tasks and IM echoes what they did', async t => {
+test('task tools only touch the owner\'s tasks; steer and decide wait for the user\'s 确认', async t => {
   const f = fixture(t, { cfg: { maxConcurrent: 2 } });
   f.app.store.update(state => {
     state.tasks.A1 = { id: 'A1', owner: f.owner, goal: '写文档', workspace: f.root, sessionId: 's1', status: 'succeeded', mode: 'auto', runtime: { bin: 'fake' } };
     state.tasks.A2 = { id: 'A2', owner: identityOf({ accountId: 'b', fromUserId: 'u2' }), goal: '别人的', workspace: f.root, sessionId: 's2', status: 'succeeded', mode: 'auto', runtime: {} };
   });
+  const autoRuns = () => Object.values(f.app.store.state.executions).filter(e => e.kind === 'auto');
   const turn = await f.say('给 A1 加一章');
-  assert.match((await f.tool(turn, 'task_status')).content, /A1 · succeeded · 写文档/);
+  assert.match((await f.tool(turn, 'task_status')).content, /A1 · 已完成 · 写文档/);
   assert.doesNotMatch((await f.tool(turn, 'task_status')).content, /别人的/);
   assert.equal((await f.tool(turn, 'task_steer', { task: 'A2', text: '删除' })).isError, true);
   assert.equal((await f.tool(turn, 'task_decide', { task: 'A1', answer: '用 prod' })).isError, true, 'no pending decision');
   const steered = await f.tool(turn, 'task_steer', { task: 'a1', text: '加一章 FAQ' });
-  assert.equal(steered.isError, false);
-  const steer = Object.values(f.app.store.state.executions).find(e => e.kind === 'auto');
-  assert.equal(steer.intent, 'steer'); assert.equal(steer.resumeSessionId, 's1'); assert.equal(steer.prompt, '加一章 FAQ');
-  assert.ok(!f.texts().some(text => /【A1·补充】/.test(text)), 'no separate echo message');
-  assert.equal((await f.tool(turn, 'task_steer', { task: 'A1', text: '再加' })).isError, true, 'busy tasks refuse more steering');
-  assert.match((await f.tool(turn, 'task_cancel', { task: 'A1' })).content, /已取消 A1 尚未启动的一轮/);
-  f.app.store.update(state => { state.tasks.A1.status = 'needs-decision'; state.tasks.A1.decision = { wakeId: 'w9', question: '哪个环境？' }; });
-  assert.equal((await f.tool(turn, 'task_decide', { task: 'A1', answer: 'staging' })).isError, false);
-  const decision = Object.values(f.app.store.state.executions).filter(e => e.kind === 'auto').at(-1);
-  assert.equal(decision.expectedWakeId, 'w9'); assert.equal(decision.prompt, 'staging');
-  await f.answer(turn, { text: '已转交。' });
-  // One message: the assistant's reply carries what IM handed to the task.
-  const reply = f.texts().filter(text => text.startsWith('已转交。'));
-  assert.equal(reply.length, 1);
-  assert.match(reply[0], /↪ 已交给 A1（补充）：加一章 FAQ\n↪ 已交给 A1（决定）：staging/);
+  assert.equal(steered.isError, false); assert.match(steered.content, /用户回复“确认”后 IM 才会交给 A1/);
+  assert.equal(autoRuns().length, 0, 'nothing reaches the task before the user confirms');
+  assert.deepEqual(f.texts(), [], 'the card waits for the reply');
+  await f.answer(turn, { text: '我拟了一条补充，回复“确认”即可发给 A1。' });
+  // Reply first, then the card it talks about.
+  assert.deepEqual(f.texts(), ['我拟了一条补充，回复“确认”即可发给 A1。', '📝 P1 待确认 · 交给 A1 的补充\n\n加一章 FAQ\n\n↩️ 回复“确认”发送，“取消”放弃；要改内容直接说']);
+  f.app.accept(f.msg('确认')); await f.app.tick(); for (let i = 0; i < 4; i++) await flush(); await f.app.tick();
+  // This adapter cannot hand off, so IM resumes the session itself.
+  assert.equal(autoRuns().length, 1);
+  assert.equal(autoRuns()[0].intent, 'steer'); assert.equal(autoRuns()[0].prompt, '加一章 FAQ'); assert.equal(autoRuns()[0].resumeSessionId, 's1');
+  assert.ok(f.texts().includes('📨 A1 补充已送达 · 写文档\n由 IM 恢复执行，这一轮结束时通知结果。'));
+  assert.equal(f.app.store.state.proposals.P1.status, 'confirmed');
+  f.app.accept(f.msg('确认')); await f.app.tick();
+  assert.equal(autoRuns().length, 1, 'a repeated 确认 delivers nothing more');
 });
 
 /** Fixture whose runtime adapter can hand work to the runtime (RuntimeAdapter.handOff). */
@@ -236,38 +263,100 @@ function handoffFixture(t, handOff) {
 }
 const handed = (text, handoff = { from: 'needs-decision', steered: true, state: 'running' }) => ({ ok: true, subtype: 'handed_off', sessionId: 's5', text, handoff });
 
-test('a decision through the assistant goes to the runtime: no IM process, one reply carrying the hand-over', async t => {
+/** Run the user's 确认 through the inbox and let the asynchronous delivery finish. */
+async function confirm(f, text = '确认') { f.app.accept(f.msg(text)); await f.app.tick(); for (let i = 0; i < 6; i++) await flush(); }
+
+test('a decision through the assistant waits for 确认, then goes to the runtime without an IM process', async t => {
   const { f, calls } = handoffFixture(t, () => handed('决定已送达，runtime 已恢复执行（tasks 中显示为运行）。'));
   const turn = await f.say('1. 接受0.7m/s 2. 不接受滑行');
   const result = await f.tool(turn, 'task_decide', { task: 'A5', answer: '用户原话：「1. 接受0.7m/s 2. 不接受滑行」' });
   assert.equal(result.isError, false, result.content);
-  assert.match(result.content, /^决定已送达，runtime 已恢复执行/); assert.match(result.content, /不必复述原文/);
+  assert.equal(calls.length, 0, 'not handed over before the user confirms');
+  await f.answer(turn, { text: '已拟好，回复“确认”即可。' });
+  assert.deepEqual(f.texts(), ['已拟好，回复“确认”即可。', '📝 P1 待确认 · 交给 A5 的决定\n回答：下一步选哪条？\n\n用户原话：「1. 接受0.7m/s 2. 不接受滑行」\n\n↩️ 回复“确认”发送，“取消”放弃；要改内容直接说']);
+  await confirm(f);
   assert.equal(calls.length, 1);
   assert.deepEqual({ intent: calls[0].intent, expectedWakeId: calls[0].expectedWakeId, resumeSessionId: calls[0].resumeSessionId, prompt: calls[0].prompt },
     { intent: 'steer', expectedWakeId: 'auto-wake-9', resumeSessionId: 's5', prompt: '用户原话：「1. 接受0.7m/s 2. 不接受滑行」' });
   assert.equal(Object.values(f.app.store.state.executions).filter(e => e.kind === 'auto').length, 0, 'IM does not resume the session itself');
   const task = f.app.store.state.tasks.A5;
   assert.equal(task.status, 'handed_off'); assert.ok(task.decision.answeredAt); assert.equal(task.handoff.state, 'running');
-  assert.equal((await f.tool(turn, 'task_decide', { task: 'A5', answer: '再答一次' })).isError, true, 'answered once');
-  await f.answer(turn, { text: '好的，已按你的决定推进。' });
-  const texts = f.texts();
-  assert.equal(texts.length, 1, `exactly one message, got: ${JSON.stringify(texts)}`);
-  assert.match(texts[0], /^好的，已按你的决定推进。\n\n↪ 已交给 A5（决定）：用户原话：「1\. 接受0\.7m\/s 2\. 不接受滑行」\n　决定已送达，runtime 已恢复执行/);
+  assert.equal(f.texts().at(-1), '📨 A5 决定已送达 · X1 训练\nruntime 已恢复执行（tasks 中显示为运行）。');
+  assert.equal(f.app.store.state.proposals.P1.status, 'confirmed');
 });
 
-test('a supplement to a parked task: hand-off, and an IM run only when the runtime will not resume it', async t => {
+test('the card is sent after the reply that explains it; a superseded card is never sent; an interrupted turn still sends its card', async t => {
+  const { f } = handoffFixture(t, () => handed('x'));
+  f.app.store.update(state => { Object.assign(state.tasks.A5, { status: 'succeeded', decision: undefined }); });
+  let turn = await f.say('A5 训练如何');
+  await f.tool(turn, 'task_steer', { task: 'A5', text: '先核日志' });
+  await f.tool(turn, 'task_steer', { task: 'A5', text: '先核日志，再跑 6k iter' });
+  await f.answer(turn, { text: '进展汇报：G2 已过门。我拟了一条推进指令，回复“确认”生效。' });
+  await f.app.flushOutbox();
+  assert.deepEqual(f.sent.map(m => m.text.split('\n')[0]), ['进展汇报：G2 已过门。我拟了一条推进指令，回复“确认”生效。', '📝 P2 待确认 · 交给 A5 的补充'], 'reply first, only the latest card');
+  // A turn cut short by a restart still sends the card it made.
+  turn = await f.say('再看看');
+  await f.tool(turn, 'task_steer', { task: 'A5', text: '看 eplen' });
+  const app = await f.restart(); await app.tick();
+  const texts = f.texts();
+  assert.match(texts.at(-2), /机器人重启了/); assert.match(texts.at(-1), /^📝 P3 待确认 · 交给 A5 的补充\n\n看 eplen/);
+});
+
+test('asking for progress never changes the task: a proposed supplement is only a card, and 取消 drops it', async t => {
+  const { f, calls } = handoffFixture(t, () => handed('补充已送达，runtime 已恢复执行（tasks 中显示为运行）。', { from: 'parked', steered: true, state: 'running' }));
+  f.app.store.update(state => { Object.assign(state.tasks.A5, { status: 'succeeded', decision: undefined }); });
+  const turn = await f.say('A5推进如何？');
+  await f.tool(turn, 'task_steer', { task: 'A5', text: '立即 gm task run --task-id TASK_168' });
+  await f.answer(turn, { text: 'A5 在等 30 分钟后的检查；我建议推一条启动指令，回复“确认”发送。' });
+  assert.equal(calls.length, 0);
+  await confirm(f, '取消');
+  assert.equal(calls.length, 0, 'cancelled: nothing handed over');
+  assert.equal(f.app.store.state.proposals.P1.status, 'cancelled');
+  assert.ok(f.texts().includes('已取消 P1。'));
+});
+
+test('a supplement card: hand-off on 确认, an IM run only when the runtime will not resume the task', async t => {
   let owned = true;
   const { f, calls } = handoffFixture(t, () => owned ? handed('补充已送达，任务下次唤醒（11:30）时读到。', { from: 'parked', steered: true, state: 'waiting' }) : null);
   f.app.store.update(state => { Object.assign(state.tasks.A5, { status: 'succeeded', decision: undefined }); });
-  const turn = await f.say('让 A5 先核日志');
-  assert.match((await f.tool(turn, 'task_steer', { task: 'A5', text: '先核日志' })).content, /下次唤醒（11:30）/);
+  let turn = await f.say('让 A5 先核日志');
+  await f.tool(turn, 'task_steer', { task: 'A5', text: '先核日志' }); await f.answer(turn);
+  await confirm(f);
+  assert.equal(calls.length, 1); assert.equal(f.texts().at(-1), '📨 A5 补充已送达 · X1 训练\n任务下次唤醒（11:30）时读到。');
   assert.equal(Object.values(f.app.store.state.executions).filter(e => e.kind === 'auto').length, 0);
   owned = false;
-  assert.match((await f.tool(turn, 'task_steer', { task: 'A5', text: '再看一眼' })).content, /任务继续执行/);
+  turn = await f.say('再让它看一眼');
+  await f.tool(turn, 'task_steer', { task: 'A5', text: '再看一眼' }); await f.answer(turn);
+  await confirm(f); await f.app.tick();
   const run = Object.values(f.app.store.state.executions).filter(e => e.kind === 'auto');
-  assert.equal(run.length, 1); assert.equal(run[0].intent, 'steer'); assert.equal(calls.length, 2);
-  await f.answer(turn, { text: '好' });
-  assert.equal(f.texts().length, 1);
+  assert.equal(run.length, 1); assert.equal(run[0].intent, 'steer'); assert.equal(run[0].prompt, '再看一眼'); assert.equal(calls.length, 2);
+});
+
+test('a confirmed delivery cut short by a restart is handed over again after it', async t => {
+  let first = true;
+  const { f, calls } = handoffFixture(t, () => first ? new Promise(() => {}) : handed('决定此前已送达，任务由 runtime 继续处理。', { from: 'needs-decision', steered: true, state: 'delivered' }));
+  const turn = await f.say('用 prod');
+  await f.tool(turn, 'task_decide', { task: 'A5', answer: '用 prod' }); await f.answer(turn);
+  await confirm(f);
+  assert.equal(calls.length, 1); assert.equal(f.app.store.state.proposals.P1.status, 'confirming');
+  first = false;
+  const app = await f.restart();
+  app.adapter.handOff = async job => { calls.push(job); return handed('决定此前已送达，任务由 runtime 继续处理。', { from: 'needs-decision', steered: true, state: 'delivered' }); };
+  f.advance(2000); await app.tick(); for (let i = 0; i < 6; i++) await flush();
+  assert.equal(calls.length, 2); assert.equal(calls[1].id, calls[0].id, 'same request identity for the replay');
+  assert.equal(app.store.state.proposals.P1.status, 'confirmed');
+  assert.equal(f.texts().at(-1), '📨 A5 决定已送达 · X1 训练\n任务由 runtime 继续处理。');
+});
+
+test('a delivery card for a decision answered meanwhile reports it instead of delivering twice', async t => {
+  const { f, calls } = handoffFixture(t, () => handed('决定已送达，runtime 已恢复执行（tasks 中显示为运行）。'));
+  const turn = await f.say('用 prod');
+  await f.tool(turn, 'task_decide', { task: 'A5', answer: '用 prod' }); await f.answer(turn);
+  f.app.accept(f.msg('决定 A5 用 staging')); await f.app.tick(); for (let i = 0; i < 6; i++) await flush();
+  assert.equal(calls.length, 1); assert.equal(calls[0].prompt, '用 staging');
+  await confirm(f);
+  assert.equal(calls.length, 1, 'the card no longer delivers');
+  assert.match(f.texts().at(-1), /^(P1 已被新的提议取代|⚠️ A5 决定未送达 · X1 训练\nA5 当前没有可回复的待决策问题)/);
 });
 
 test('a decision sent as a message is handed to the runtime and answered with one line', async t => {
@@ -275,7 +364,7 @@ test('a decision sent as a message is handed to the runtime and answered with on
   f.app.accept(f.msg('', { commandText: '用 0.7 m/s', text: '用 0.7 m/s', quoteContext: '【待决策 A5】X1 训练\n请求标识：auto-wake-9\n问题：下一步选哪条？' }));
   await f.app.tick(); await flush(); await flush(); await flush();
   assert.equal(calls.length, 1); assert.equal(calls[0].expectedWakeId, 'auto-wake-9'); assert.equal(calls[0].prompt, '用 0.7 m/s');
-  assert.deepEqual(f.texts(), ['【A5·决定】决定已送达，runtime 已恢复执行（tasks 中显示为运行）。']);
+  assert.deepEqual(f.texts(), ['📨 A5 决定已送达 · X1 训练\nruntime 已恢复执行（tasks 中显示为运行）。']);
   assert.equal(Object.values(f.app.store.state.executions).filter(e => e.kind === 'auto').length, 0);
   assert.ok(f.app.store.state.tasks.A5.decision.answeredAt);
 });
@@ -298,8 +387,8 @@ test('two decisions arriving together: the second waits for the first and is ref
   assert.equal(calls.length, 1, 'only the first decision reached the runtime');
   assert.equal(calls[0].prompt, '用 prod');
   const texts = f.texts();
-  assert.ok(texts.includes('【A5·决定】决定已送达，runtime 已恢复执行（tasks 中显示为运行）。'));
-  assert.ok(texts.some(text => /^未交付决定：A5 当前没有可回复的待决策问题/.test(text)), JSON.stringify(texts));
+  assert.ok(texts.includes('📨 A5 决定已送达 · X1 训练\nruntime 已恢复执行（tasks 中显示为运行）。'));
+  assert.ok(texts.some(text => /^⚠️ A5 决定未送达 · X1 训练\nA5 当前没有可回复的待决策问题/.test(text)), JSON.stringify(texts));
 });
 
 test('a decision interrupted by a restart is delivered once after it, without a false "expired"', async t => {
@@ -313,14 +402,14 @@ test('a decision interrupted by a restart is delivered once after it, without a 
   await app.tick(); for (let i = 0; i < 4; i++) await flush();
   assert.equal(calls.length, 2);
   assert.equal(calls[1].id, calls[0].id, 'same request identity, so the runtime recognises the replay');
-  assert.deepEqual(f.texts(), ['【A5·决定】决定此前已送达，任务由 runtime 继续处理。']);
+  assert.deepEqual(f.texts(), ['📨 A5 决定已送达 · X1 训练\n任务由 runtime 继续处理。']);
   assert.ok(app.store.state.tasks.A5.decision.answeredAt);
 });
 
 test('a refused hand-off is reported, not swallowed', async t => {
   const { f } = handoffFixture(t, () => { throw new Error('待决策请求已变化或过期，请重新查询后回复'); });
   f.app.accept(f.msg('决定 A5 用 prod')); await f.app.tick(); await flush(); await flush(); await flush();
-  assert.deepEqual(f.texts(), ['未交付决定：待决策请求已变化或过期，请重新查询后回复']);
+  assert.deepEqual(f.texts(), ['⚠️ A5 决定未送达 · X1 训练\n待决策请求已变化或过期，请重新查询后回复']);
   assert.equal(f.app.store.state.tasks.A5.decision.answeredAt, undefined);
 });
 
@@ -450,4 +539,48 @@ test('wall-clock reminder times are read in the owner\'s time zone', () => {
   assert.equal(parseAt('2026-11-02 09:00', now, { timeZone: 'America/New_York' }), Date.UTC(2026, 10, 2, 14, 0));
   assert.throws(() => parseAt('2026-02-30 09:00', now, { timeZone: 'Asia/Shanghai' }), /无效时间/);
   assert.equal(planSchedule({ text: '开会', at: '2026-10-28 15:00' }, now, { timeZone: 'Asia/Shanghai' }).at, Date.UTC(2026, 9, 28, 7, 0));
+});
+
+const fakeHuman = () => ({ openTickets: () => [], isFilling: () => false, observe() {}, rememberOrigin() {} });
+
+test('the assistant judges auto or sapiens; the card shows the mode and the user agrees or switches it', async t => {
+  const dirs = folders(t), f = fixture(t, { roots: [dirs.roots] });
+  f.app.setHumanTasks(fakeHuman());
+  const workspace = path.join(dirs.roots, 'wechat-bot');
+  let turn = await f.say('帮我调一下机器人步态，要拍视频看效果');
+  const out = await f.tool(turn, 'task_propose', { goal: '调步态', workspace, sapiens: true });
+  assert.equal(out.isError, false); assert.match(out.content, /P1（模式 sapiens）/);
+  await f.answer(turn);
+  const card = f.texts().find(text => text.startsWith('📝 P1 待确认 · 启动新任务'));
+  assert.match(card, /\n模式：sapiens（人工协作：需要你亲手做的事，任务执行中会发 H 工单给你）\n/);
+  assert.match(card, /回复“确认”开始，“改用 auto”换模式开始，“取消”放弃/);
+  f.app.accept(f.msg('确认')); await f.app.tick();
+  assert.equal(f.app.store.state.tasks.A1.mode, 'sapiens');
+  const job = JSON.parse(fs.readFileSync(path.join(f.launches[0], 'request.json')));
+  assert.equal(job.mode, 'sapiens'); assert.equal(job.prompt, '调步态', 'the brief is the confirmed goal; tickets are up to the task');
+  assert.ok(f.texts().some(text => /▶️ A1 已开始[\s\S]*模式：sapiens（人工协作）/.test(text)));
+
+  const g = fixture(t, { roots: [dirs.roots] });
+  g.app.setHumanTasks(fakeHuman());
+  turn = await g.say('整理一下项目文档');
+  assert.match((await g.tool(turn, 'task_propose', { goal: '整理文档', workspace })).content, /P1（模式 auto）/);
+  await g.answer(turn);
+  assert.match(g.texts().find(text => text.startsWith('📝 P1')), /\n模式：auto（自主执行）\n[\s\S]*“改用 sapiens”换模式开始/);
+  g.app.accept(g.msg('改用 sapiens')); await g.app.tick();
+  assert.equal(g.app.store.state.tasks.A1.mode, 'sapiens', 'switching the mode also confirms');
+  assert.equal(g.app.store.state.proposals.P1.confirmedMode, 'sapiens');
+});
+
+test('with human tickets off, proposals are auto and sapiens cannot be chosen', async t => {
+  const dirs = folders(t), f = fixture(t, { roots: [dirs.roots] });
+  const turn = await f.say('帮我调一下机器人步态');
+  assert.match((await f.tool(turn, 'task_propose', { goal: '调步态', workspace: path.join(dirs.roots, 'wechat-bot'), sapiens: true })).content, /模式 auto：人工工单未开启/);
+  await f.answer(turn);
+  const card = f.texts().find(text => text.startsWith('📝 P1'));
+  assert.match(card, /模式：auto（自主执行）/); assert.doesNotMatch(card, /改用/);
+  f.app.accept(f.msg('改用 sapiens')); await f.app.tick();
+  assert.equal(Object.keys(f.app.store.state.tasks).length, 0);
+  assert.match(f.texts().at(-1), /人工工单未开启.*回复“确认”按 auto 开始/);
+  f.app.accept(f.msg('确认')); await f.app.tick();
+  assert.equal(f.app.store.state.tasks.A1.mode, 'auto');
 });

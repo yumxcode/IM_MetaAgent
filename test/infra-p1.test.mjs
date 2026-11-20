@@ -200,3 +200,19 @@ test('channel cron first occurrence respects selected timezone before runtime ha
   const {nextCronTime}=await import('../src/schedules.mjs');
   assert.equal(nextCronTime('0 8 * * *',Date.parse('2026-11-01T00:00:00Z'),{timeZone:'America/New_York'}),Date.parse('2026-11-01T13:00:00Z'));
 });
+
+test('worker checks cancellation between durable heartbeats', async t => {
+  const dir = temp(t);
+  const { atomicWrite, readState } = await import('../src/durable-store.mjs');
+  const { runWorker } = await import('../src/execution-worker.mjs');
+  atomicWrite(path.join(dir, 'request.json'), { id: 'e-heartbeat', kind: 'tasks', runtime: {} });
+  const work = runWorker(dir, { adapterFactory: async () => ({
+    execute: async (_job, { signal }) => new Promise(resolve => signal.addEventListener('abort',
+      () => resolve({ ok: false, subtype: 'cancelled' }), { once: true })),
+  }) });
+  const file = path.join(dir, 'heartbeat.json'), first = readState(file).at;
+  atomicWrite(path.join(dir, 'cancel.json'), {});
+  await work;
+  assert.equal(readState(file).at, first);
+  assert.equal(readState(path.join(dir, 'result.json')).subtype, 'cancelled');
+});

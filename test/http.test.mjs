@@ -135,9 +135,9 @@ test("preaborted requests never issue a network call", async (t) => {
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("poll timeout and stop abort return empty success with the existing cursor", async (t) => {
+test("poll timeout signals loss of contact and explicit stop retains the cursor", async (t) => {
   t.mock.method(globalThis, "fetch", async (url, options) => abortPromise(options.signal));
-  assert.deepEqual(await getUpdates({ baseUrl: BASE, getUpdatesBuf: "cursor", timeoutMs: 5 }), { ret: 0, msgs: [], get_updates_buf: "cursor" });
+  await assert.rejects(getUpdates({ baseUrl: BASE, getUpdatesBuf: "cursor", timeoutMs: 5 }), { name: "WeixinTimeoutError" });
   const controller = new AbortController(); controller.abort();
   assert.deepEqual(await getUpdates({ baseUrl: BASE, getUpdatesBuf: "cursor", abortSignal: controller.signal }), { ret: 0, msgs: [], get_updates_buf: "cursor" });
 });

@@ -49,12 +49,11 @@ test('status notice names the task by its first line and never carries the whole
   assert.equal(goalTitle('\n  第一行  \n第二行'), '第一行');
   const notice = statusNotice({ id: 'A3', goal: BRIEF }, 'finished', { note: '训练完成，报告在 docs/' });
   assert.ok(notice.length < 400, `short: ${notice.length}`);
-  assert.match(notice, /^【A3·状态】任务已在后台结束（runtime：finished）/);
-  assert.match(notice, /任务：X1 29DOF supermimic/);
-  assert.match(notice, /说明：训练完成，报告在 docs\//);
+  assert.match(notice, /^🏁 A3 已结束 · X1 29DOF supermimic 第二阶段\n/);
+  assert.match(notice, /\n训练完成，报告在 docs\/\n/);
   assert.match(notice, /详情：\/tasks inspect A3$/);
   assert.ok(!notice.includes('第 2 项要求'));
-  assert.match(statusNotice({ id: 'A4', goal: 'g' }, 'failed', { stopReason: 'error' }), /后台执行失败[\s\S]*原因：error/);
+  assert.match(statusNotice({ id: 'A4', goal: 'g' }, 'failed', { stopReason: 'error' }), /^⚠️ A4 后台失败 · g\n原因：error/);
 });
 
 function syncFixture(t, views) {
@@ -100,8 +99,8 @@ test('a task the runtime resumed and finished on its own gets one short 【状�
   await f.app.syncTasks();
   const sent = f.outbox();
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /^【A6·状态】任务已在后台结束/);
-  assert.match(sent[0], /说明：全部完成/);
+  assert.match(sent[0], /^🏁 A6 已结束 · /);
+  assert.match(sent[0], /\n全部完成\n/);
   assert.ok(sent[0].length < 400);
 });
 
@@ -124,18 +123,18 @@ test('end to end: an auto run sends one 【结果】 and the later runtime "fini
   views[0].status = 'finished';
   await app.syncTasks();
   const texts = Object.values(app.store.state.outbox).map(o => o.text);
-  assert.equal(texts.filter(x => x.startsWith('【A1·结果】')).length, 1);
-  assert.equal(texts.filter(x => x.startsWith('【A1·状态】')).length, 0);
-  assert.ok(texts.find(x => x.startsWith('【A1·已开始】')).length < 400);
+  assert.equal(texts.filter(x => x.startsWith('✅ A1 本轮完成')).length, 1);
+  assert.equal(texts.filter(x => /^(🏁|⚠️) A1 /.test(x)).length, 0);
+  assert.ok(texts.find(x => x.startsWith('▶️ A1 已开始')).length < 400);
 });
 
 test('a parked run reads as "挂起，约 N 后继续" instead of the raw park line', () => {
   const parked = { ok: true, subtype: 'parked', text: 'Auto session parked for 3000000ms: P3 v6 启动；50 分钟后验证修复是否生效。' };
-  assert.equal(resultHead(parked), '本次执行已挂起，约 50 分钟后由 runtime 自动继续');
+  assert.equal(resultHead(parked, { id: 'A5', goal: 'X1 SMP 训练：实现 1 m/s' }), '⏸️ A5 已挂起 · X1 SMP 训练（约 50 分钟后自动继续）');
   assert.equal(resultBody(parked), 'P3 v6 启动；50 分钟后验证修复是否生效。');
-  assert.equal(resultHead({ ok: true, subtype: 'parked', text: 'Auto session parked for 7200000ms: x' }), '本次执行已挂起，约 2 小时后由 runtime 自动继续');
-  assert.equal(resultHead({ ok: true, subtype: 'success' }), '本次执行已返回');
-  assert.equal(resultHead({ ok: false, subtype: 'error_max_turns' }), '本次执行未完成');
+  assert.equal(resultHead({ ok: true, subtype: 'parked', text: 'Auto session parked for 7200000ms: x' }, { id: 'A5', title: 'X1' }), '⏸️ A5 已挂起 · X1（约 2 小时后自动继续）');
+  assert.equal(resultHead({ ok: true, subtype: 'success' }, { id: 'A1', goal: '写周报' }), '✅ A1 本轮完成 · 写周报');
+  assert.equal(resultHead({ ok: false, subtype: 'error_max_turns' }, { id: 'A1', goal: '写周报' }), '⚠️ A1 本轮未完成 · 写周报');
   assert.equal(resultBody({ ok: true, subtype: 'success', text: 'Auto session parked for 1ms: kept' }), 'Auto session parked for 1ms: kept');
 });
 
@@ -156,6 +155,6 @@ test('an execution the runtime took over sends one labelled line (none for an as
   await app.tick();
   const task = app.store.state.tasks.A1;
   assert.equal(task.status, 'handed_off'); assert.equal(task.resultNotifiedAt, 1, 'the runtime turn is not reported yet');
-  const texts = Object.values(app.store.state.outbox).map(o => o.text).filter(x => x.startsWith('【A1·'));
-  assert.deepEqual(texts.filter(x => !x.startsWith('【A1·已开始】')), ['【A1·继续】runtime 已恢复执行（tasks 中显示为运行）。']);
+  const texts = Object.values(app.store.state.outbox).map(o => o.text).filter(x => / A1 /.test(x));
+  assert.deepEqual(texts.filter(x => !x.includes('目录：')), ['▶️ A1 继续 · 训练\nruntime 已恢复执行（tasks 中显示为运行）。']);
 });

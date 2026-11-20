@@ -59,7 +59,7 @@ test('without WEIXIN_ALLOW_FROM the first private sender becomes the only owner'
 test('owner upgrade: one historic contact is adopted, several fail closed, * stays open', async t => {
   const f = fixture(t, { cfg: { allowFrom: [] } });
   await f.app.close();
-  const seed = contacts => { const store = new DurableStore(f.root); store.update(state => { state.contacts = contacts; delete state.owner; delete state.ownerAmbiguous; }); store.close(); };
+  const seed = contacts => { const store = new DurableStore(f.root); store.update(state => { state.contacts = contacts; delete state.ownerMigrationDone; delete state.owner; delete state.ownerAmbiguous; }); store.close(); };
   seed({ [identityOf({ accountId: 'b', fromUserId: 'old' })]: { accountId: 'b', userId: 'old', token: 't' } });
   await f.restart({ allowFrom: [] });
   assert.equal(f.app.store.state.owner.via, 'migrated'); assert.equal(f.app.store.state.owner.userId, 'old');
@@ -88,7 +88,7 @@ test('needs-decision tasks are announced once and a quoted reply steers the task
   const f = fixture(t);
   await parkedTask(f);
   await f.app.checkDecisions(); await f.app.checkDecisions();
-  const notices = outboxTexts(f.app).filter(text => text.startsWith('【待决策 A1】'));
+  const notices = outboxTexts(f.app).filter(text => text.startsWith('❓ A1 待决策'));
   assert.equal(notices.length, 1); assert.match(notices[0], /staging 还是 prod/);
   assert.equal(f.app.store.state.tasks.A1.status, 'needs-decision');
   // A quoted reply reaches the task wherever the conversation is.
@@ -100,7 +100,31 @@ test('needs-decision tasks are announced once and a quoted reply steers the task
   // A new wake id (a second decision later) is announced again.
   f.finish(1, { sessionId: 'session-0' }); await f.app.tick();
   f.runtime.list[0].wakeId = 'w2'; await f.app.checkDecisions();
-  assert.equal(outboxTexts(f.app).filter(text => text.startsWith('【待决策 A1】')).length, 2);
+  assert.equal(outboxTexts(f.app).filter(text => text.startsWith('❓ A1 待决策')).length, 2);
+});
+
+test('a decision card lists the options, hides the wake id, and a quoted number is spelled out for the task', async t => {
+  const f = fixture(t);
+  f.app.accept(f.msg('/auto 部署新版本')); await f.app.tick();
+  f.finish(0, { text: '[verify] 待决策' }); await f.app.tick();
+  f.runtime.list = [{ target: { workspace: f.app.store.state.tasks.A1.workspace, sessionId: 'session-0' }, status: 'needs-decision', wakeId: 'w1' }];
+  f.runtime.inspect = { task: { wake: { checkpoint: { needsHuman: { question: '部署目标已就绪，下一步选哪条——(a) 先上 staging 观察一天；(b) 直接上 prod；(c) 暂停发布？' } } } } };
+  await f.app.checkDecisions();
+  const card = outboxTexts(f.app).find(text => text.startsWith('❓ A1 待决策'));
+  assert.equal(card, '❓ A1 待决策 · 部署新版本\n\n部署目标已就绪，下一步选哪条？\n① 先上 staging 观察一天\n② 直接上 prod\n③ 暂停发布\n\n↩️ 引用本条回复编号或你的决定，或直接告诉助理');
+  assert.doesNotMatch(card, /请求标识|w1/);
+  f.app.accept(f.msg('2', { quoteContext: `[引用: ${card}]`, quotes: [{ body: card }] })); await f.app.tick();
+  const request = f.request(1);
+  assert.equal(request.prompt, '选 ②：直接上 prod'); assert.equal(request.expectedWakeId, 'w1');
+  // A later decision gets its own card; quoting the OLD card cannot answer the new question.
+  f.finish(1, { sessionId: 'session-0' }); await f.app.tick();
+  f.runtime.list[0].wakeId = 'w2';
+  f.runtime.inspect = { task: { wake: { checkpoint: { needsHuman: { question: '上线后错误率 0.3%，要回滚吗？' } } } } };
+  await f.app.checkDecisions();
+  assert.equal(outboxTexts(f.app).filter(text => text.startsWith('❓ A1 待决策')).length, 2);
+  f.app.accept(f.msg('回滚', { quoteContext: `[引用: ${card}]`, quotes: [{ body: card }] })); await f.app.tick(); await f.app.flushOutbox();
+  assert.ok(f.sent.some(s => /没有可回复的当前待决策请求/.test(s.text)), 'an answer to an old card is refused');
+  assert.equal(f.app.store.state.tasks.A1.decision.wakeId, 'w2'); assert.equal(f.app.store.state.tasks.A1.decision.answeredAt, undefined);
 });
 
 test('the explicit decision command works anywhere and unknown tasks are refused', async t => {
@@ -126,11 +150,11 @@ test('reminders proposed by chat are confirmed, fire durably and can be cancelle
   const confirmation = outboxTexts(f.app).find(text => text.startsWith('好的'));
   assert.match(confirmation, /已创建 R1 · 提醒/); assert.match(confirmation, /已创建 R2 · 提醒 · 每天 08:00/); assert.match(confirmation, /提醒未生效/);
   f.advance(60 * 60 * 1000); await f.app.tick();
-  const fired = Object.values(f.app.store.state.outbox).find(o => o.text.startsWith('【R1·提醒】喝水'));
+  const fired = Object.values(f.app.store.state.outbox).find(o => o.text.startsWith('⏰ R1 提醒\n喝水'));
   assert.ok(fired); assert.equal(fired.fallbackAlert, true);
   assert.equal(f.app.store.state.schedules.R1.enabled, false);
   await f.restart(); await f.app.tick();
-  assert.equal(Object.values(f.app.store.state.outbox).filter(o => o.text.startsWith('【R1·提醒】喝水')).length, 1);
+  assert.equal(Object.values(f.app.store.state.outbox).filter(o => o.text.startsWith('⏰ R1 提醒\n喝水')).length, 1);
   assert.ok(f.app.store.state.notices[identityOf(f.msg(''))].some(n => n.refId === 'R1'), 'the fired reminder is remembered for the assistant');
   // Local commands in /tasks.
   f.app.accept(f.msg('/tasks 提醒')); await f.app.tick();
@@ -140,7 +164,7 @@ test('reminders proposed by chat are confirmed, fire durably and can be cancelle
 });
 
 test('scheduled prompts are handed to runtime and receipts are delivered exactly once locally', async t => {
-  const f = fixture(t); const submitted = [], cancelled = [];
+  const f = fixture(t, { cfg: { dailyBudgetUsd: 0 } }); const submitted = [], cancelled = [];
   const receipts = [{ id: 'run-1', status: 'succeeded', text: '今日要闻', completedAt: f.time }];
   f.app.adapter.schedules = async () => ({ submit(spec) { submitted.push(spec); }, cancel(id) { cancelled.push(id); }, receipts() { return receipts; }, ensureWorker() {} });
   f.app.store.update(state => {
@@ -205,4 +229,168 @@ test('file snapshot integrity is checked before sending and a missing file fails
   await assert.rejects(()=>f.app.sendEntry(entry,'token'),error=>error.permanent===true);
   fs.unlinkSync(file);
   await assert.rejects(()=>f.app.sendEntry(entry,'token'),error=>error.permanent===true);
+});
+
+test('a rejected delivery releases the next reply and a rejected failure notice cannot recurse', async t => {
+  const f = fixture(t), msg = f.msg('hello');
+  const attempts = [];
+  f.app.bot.sendText = async ({ text }) => {
+    attempts.push(text);
+    if (text !== 'second') throw Object.assign(new Error('invalid content'), { status: 400 });
+  };
+  f.app.store.update(state => {
+    state.contacts[identityOf(msg)] = { token: 't' };
+    f.app.addReply(state, msg, 'first', 'one');
+    f.app.addReply(state, msg, 'second', 'two');
+  });
+  await f.app.flushOutbox(); await f.app.flushOutbox(); await f.app.flushOutbox();
+  assert.deepEqual(attempts.slice(0, 2), ['first', 'second']);
+  assert.equal(attempts.length, 3);
+  assert.equal(f.app.index.pendingOutbox.size, 0);
+});
+
+test('an external decision and completion clear the old IM question', async t => {
+  const f = fixture(t);
+  await parkedTask(f); await f.app.checkDecisions();
+  const owner = identityOf(f.msg(''));
+  assert.equal(f.app.pendingDecisions(f.app.store.state, owner).length, 1);
+  f.advance(60000);
+  f.runtime.list[0].status = 'finished';
+  await f.app.syncTasks();
+  const task = f.app.store.state.tasks.A1;
+  assert.equal(f.app.pendingDecisions(f.app.store.state, owner).length, 0);
+  assert.equal(task.runtimeState.status, 'finished');
+  assert.equal(task.completedAt, f.time);
+  assert.match(f.app.taskSummary(owner, 'A1'), /已完成/);
+});
+
+test('the daily admission budget is shared across workers, survives restart and rolls over', async t => {
+  const f = fixture(t, { cfg: { dailyBudgetUsd: 2, autoMaxBudgetUsd: 1.5, maxConcurrent: 3 } });
+  for (const goal of ['first', 'second', 'third']) f.app.accept(f.msg('/auto ' + goal));
+  await f.app.tick();
+  assert.equal(f.launches.length, 2);
+  assert.deepEqual([f.request(0).runtime.maxBudgetUsd, f.request(1).runtime.maxBudgetUsd], [1.5, 0.5]);
+  assert.equal(f.app.store.state.dailySpend.used, 2);
+  assert.ok(outboxTexts(f.app).some(text => text.includes('今日模型额度不足')));
+  await f.restart();
+  f.app.accept(f.msg('/tasks budget')); await f.app.tick();
+  assert.ok(outboxTexts(f.app).some(text => text.includes('$2.0000 / $2')));
+  f.finish(0, { costUsd: 0.1 }); f.finish(1, { costUsd: 0.2 }); await f.app.tick();
+  assert.ok(Math.abs(f.app.store.state.dailySpend.used - 0.3) < 1e-8);
+  f.advance(DAY);
+  f.app.accept(f.msg('/auto tomorrow')); await f.app.tick();
+  assert.equal(f.app.store.state.dailySpend.used, 1.5);
+});
+
+test('a metered schedule uses a durable one-shot worker and delivers its receipt once', async t => {
+  const f = fixture(t, { cfg: { dailyBudgetUsd: 4, talkMaxBudgetUsd: 0.75 } });
+  const origin = f.msg(''), owner = identityOf(origin);
+  f.app.store.update(state => f.app.applyScheduleOps(state, owner, origin,
+    [{ type: 'create', kind: 'talk', text: 'brief', at: f.time + 1000 }]));
+  f.advance(1000); await f.app.tick(); await f.app.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.request(0).kind, 'scheduled');
+  assert.equal(f.request(0).runtime.maxBudgetUsd, 0.75);
+  await f.restart(); f.finish(0, { text: 'scheduled result', costUsd: 0.1 });
+  await f.app.tick(); await f.app.tick();
+  assert.equal(f.app.store.state.schedules.R1.enabled, false);
+  assert.equal(f.app.store.state.schedules.R1.lastStatus, 'succeeded');
+  assert.equal(outboxTexts(f.app).filter(text => text.includes('scheduled result')).length, 1);
+  assert.equal(f.launches.length, 1);
+  assert.ok(Math.abs(f.app.store.state.dailySpend.used - 0.1) < 1e-8);
+});
+
+test('local status and cancellation remain available when the execution queue is full', async t => {
+  const f = fixture(t, { cfg: { maxQueued: 1 } });
+  f.app.accept(f.msg('/auto one')); f.app.accept(f.msg('/auto two')); await f.app.tick();
+  assert.equal(f.launches.length, 1);
+  assert.ok(outboxTexts(f.app).some(text => text.includes('队列已满')));
+  f.app.accept(f.msg('/tasks budget')); f.app.accept(f.msg('/tasks cancel A1')); await f.app.tick();
+  assert.ok(outboxTexts(f.app).some(text => text.includes('执行队列：1 / 1')));
+  assert.ok(fs.existsSync(path.join(f.launches[0], 'cancel.json')));
+});
+
+test('a reset owner stays cleared after restart and can be claimed by a new private contact', async t => {
+  const f = fixture(t, { cfg: { allowFrom: [] } });
+  f.app.accept(f.msg('想法本'));
+  await f.app.close();
+  const { execFileSync } = await import('node:child_process');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'im-owner-cli-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const dir = path.join(base, 'openclaw-weixin', 'personal-agent');
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  fs.cpSync(f.root, dir, { recursive: true });
+  execFileSync(process.execPath, ['weixin-meta-agent.mjs', '--reset-owner'], {
+    env: { ...process.env, WEIXIN_STATE_DIR: base, WEIXIN_ALLOW_FROM: '' },
+  });
+  const app = new PersonalAgent({ root: dir, bot: {}, cfg: { allowFrom: [], groupTrigger: 'off' } });
+  try {
+    assert.equal(app.store.state.owner, undefined);
+    app.accept(f.msg('想法本', { fromUserId: 'new' }));
+    assert.equal(app.store.state.owner.userId, 'new');
+  } finally { await app.close(); }
+});
+
+test('switching a previously delegated schedule drains its receipt before local admission', async t => {
+  const f = fixture(t, { cfg: { dailyBudgetUsd: 4 } });
+  const origin = f.msg(''), owner = identityOf(origin);
+  const first = f.time, future = first + 60000, cancelled = [];
+  let active = true;
+  f.app.adapter.schedules = async () => ({
+    cancel(id) { cancelled.push(id); },
+    inspect() { return active ? { running: first } : { nextAt: future }; },
+    receipts() { return active ? [] : [{ id: 'old:' + first, status: 'succeeded', text: 'old result' }]; },
+    ensureWorker() {}, submit() { throw new Error('old schedule re-submitted'); },
+  });
+  f.app.store.update(s => { s.schedules.R1 = { id: 'R1', owner, origin, kind: 'talk', text: 'brief',
+    enabled: true, nextAt: first, cron: '* * * * *', runtimeSpec: { id: 'old', workspace: f.root } }; });
+  await f.app.syncRuntimeSchedules(); f.app.runSchedules();
+  assert.equal(f.app.index.activeExec.size, 0);
+  active = false; await f.app.syncRuntimeSchedules(); f.app.runSchedules();
+  assert.deepEqual(cancelled, ['old', 'old']);
+  assert.equal(f.app.store.state.schedules.R1.metered, true);
+  assert.ok(outboxTexts(f.app).some(text => text.includes('old result')));
+  f.advance(61000); await f.app.tick(); assert.equal(f.launches.length, 1);
+});
+
+test('simultaneous schedules share queue capacity and a running schedule accepts cancellation', async t => {
+  const f = fixture(t, { cfg: { maxQueued: 1 } });
+  const origin = f.msg(''), owner = identityOf(origin);
+  f.app.store.update(state => f.app.applyScheduleOps(state, owner, origin, ['one', 'two'].map(text => ({
+    type: 'create', kind: 'talk', text, at: f.time + 1000,
+  }))));
+  f.advance(1000); await f.app.tick();
+  assert.equal(f.app.index.activeExec.size, 1);
+  assert.equal(f.app.store.state.schedules.R2.inFlight, undefined);
+  f.app.accept(f.msg('/tasks cancel R1')); await f.app.tick();
+  assert.ok(fs.existsSync(path.join(f.launches[0], 'cancel.json')));
+  f.finish(0, { ok: false, subtype: 'cancelled', costUsd: 0 }); await f.app.tick(); await f.app.tick();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.request(1).scheduleId, 'R2');
+});
+
+test('a scheduled occurrence leaves capacity for a previously accepted user request', async t => {
+  const f = fixture(t, { cfg: { maxQueued: 1 } });
+  const origin = f.msg(''), owner = identityOf(origin);
+  f.app.store.update(state => f.app.applyScheduleOps(state, owner, origin, [{ type: 'create', kind: 'talk', text: 'later', at: f.time + 1000 }]));
+  f.app.accept(f.msg('/auto first'));
+  f.advance(1000); await f.app.tick();
+  assert.equal(f.request(0).kind, 'auto');
+  assert.equal(f.app.store.state.schedules.R1.inFlight, undefined);
+  f.finish(0, { costUsd: 0 }); await f.app.tick(); await f.app.tick();
+  assert.equal(f.request(1).scheduleId, 'R1');
+});
+
+test('a refused continuation preserves the original task result and execution', async t => {
+  const f = fixture(t, { cfg: { dailyBudgetUsd: 1, autoMaxBudgetUsd: 1 } });
+  f.app.accept(f.msg('/auto original')); await f.app.tick();
+  f.finish(0, { costUsd: 1 }); await f.app.tick();
+  const id = f.app.store.state.tasks.A1.executionId;
+  f.app.accept(f.msg('/auto --continue A1')); await f.app.tick();
+  const task = f.app.store.state.tasks.A1;
+  assert.equal(task.executionId, id);
+  assert.equal(task.status, 'succeeded');
+  assert.equal(task.result.text, '完成结果');
+  assert.equal(f.launches.length, 1);
+  assert.ok(outboxTexts(f.app).some(text => text.includes('此次请求未启动')));
 });

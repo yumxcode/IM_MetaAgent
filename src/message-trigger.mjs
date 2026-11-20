@@ -7,8 +7,9 @@
 export const COMMAND_HELP = `直接发消息即可：聊天、搜索、提醒由助理直接处理；较大的工作，助理会先和你确认工作文件夹，再启动工作任务。
 快捷命令（可选）：
 /auto 目标：明确作为工作任务交办
-/tasks：查看工作任务；/tasks inspect A1、cancel A1、resend A1；/tasks 其他内容：后台任务运维
+/tasks：查看工作任务；/tasks budget 查看额度和队列；/tasks inspect A1、cancel A1、resend A1；/tasks 其他内容：后台任务运维
 /pending 查看待处理；/respond H1 填写 选择工单，/respond 内容 回填
+记个想法：内容 · 想法本 · 删除想法 I1
 /new 新建聊天上下文；/notify 查看通知设置`;
 
 /** Pre-1.5 standalone mode markers. They no longer switch anything. */

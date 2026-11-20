@@ -34,9 +34,10 @@ export async function startPolling(opts) {
   let wasPaused = false;
   // Set on the first failure (network or stale token); cleared by the next good poll.
   let unhealthySince = null;
+  let lastHealthyAt = Date.now();
 
-  const reportError = async (err) => {
-    try { await onError?.(err); } catch { aLog("warn", "onError callback threw"); }
+  const reportError = async (err, phase) => {
+    try { await onError?.(err, { accountId, phase, since: unhealthySince }); } catch { aLog("warn", "onError callback threw"); }
   };
   const wait = async (duration) => {
     if (abortSignal?.aborted) return;
@@ -76,6 +77,7 @@ export async function startPolling(opts) {
       wasPaused = false;
       if (abortSignal?.aborted) break;
     }
+    let phase = "poll";
     try {
       const startedAt = Date.now();
       aLog("debug", "getUpdates", { bufLen: getUpdatesBuf.length, timeoutMs: nextTimeoutMs });
@@ -91,13 +93,9 @@ export async function startPolling(opts) {
         throw new WeixinApiError(`getUpdates: ret=${resp.ret} errcode=${resp.errcode}`, { ret: resp.ret, errcode: resp.errcode, endpoint: "getUpdates" });
       }
       if (Number.isFinite(resp.longpolling_timeout_ms) && resp.longpolling_timeout_ms > 0) {
-        nextTimeoutMs = resp.longpolling_timeout_ms;
+        nextTimeoutMs = Math.min(resp.longpolling_timeout_ms, 300_000) + 5000; // Allow the server time to return its empty response.
       }
-      consecutiveFailures = 0;
-      if (unhealthySince !== null) {
-        const since = unhealthySince; unhealthySince = null;
-        try { await onHealthy?.({ accountId, since, downMs: Date.now() - since }); } catch { aLog("warn", "onHealthy callback threw"); }
-      }
+      phase = "inbox";
       const commitCursor = async () => {
         if (typeof resp.get_updates_buf === "string" && resp.get_updates_buf !== "") {
           await saveSyncBuf?.(resp.get_updates_buf);
@@ -116,6 +114,12 @@ export async function startPolling(opts) {
         }
       }
       if (ackAfterHandle && processed === msgs.length) await commitCursor();
+      if (processed !== msgs.length && abortSignal?.aborted) break;
+      consecutiveFailures = 0; lastHealthyAt = Date.now();
+      if (unhealthySince !== null) {
+        const since = unhealthySince; unhealthySince = null;
+        try { await onHealthy?.({ accountId, since, downMs: Date.now() - since }); } catch { aLog("warn", "onHealthy callback threw"); }
+      }
       // Empty polls should normally be held by the server. Defend against an
       // immediate empty response (or zero-duration test timeout) causing a spin.
       if (msgs.length === 0 && !abortSignal?.aborted) {
@@ -124,18 +128,18 @@ export async function startPolling(opts) {
       }
     } catch (err) {
       if (abortSignal?.aborted) break;
-      unhealthySince ??= Date.now();
+      unhealthySince ??= lastHealthyAt;
       if (err?.isSessionExpired || err?.isStaleToken || err?.errcode === SESSION_EXPIRED_ERRCODE || err?.ret === SESSION_EXPIRED_ERRCODE) {
         pauseSession(accountId);
         wasPaused = true;
         consecutiveFailures = 0;
         aLog("error", "bot token is stale; API requests paused until refreshed or cooldown ends", { errcode: SESSION_EXPIRED_ERRCODE });
-        await reportError(err);
+        await reportError(err, phase);
         continue;
       }
       consecutiveFailures++;
-      aLog("warn", "getUpdates failed", { count: `${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}`, ...classifyFetchError(err) });
-      await reportError(err);
+      aLog("warn", "poll batch failed", { phase, count: `${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}`, ...classifyFetchError(err) });
+      await reportError(err, phase);
       const backoff = consecutiveFailures >= MAX_CONSECUTIVE_FAILURES;
       if (backoff) consecutiveFailures = 0;
       await wait(backoff ? BACKOFF_DELAY_MS : RETRY_DELAY_MS);

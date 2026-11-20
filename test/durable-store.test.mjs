@@ -99,3 +99,28 @@ test('verify mode catches a write that bypassed the update view', t => {
   assert.throws(() => store.update(state => { state.nextTask++; }), /state\.tasks\.A1/);
   store.close();
 });
+
+test('a failed journal compaction keeps a writable journal', t => {
+  const root = dir(t), store = new DurableStore(root);
+  store.update(s => { s.inbox.first = { status: 'queued' }; });
+  const fault = t.mock.method(fs, 'ftruncateSync', () => { throw new Error('rotation failed'); });
+  assert.throws(() => store.snapshot(), /rotation failed/);
+  fault.mock.restore();
+  store.update(s => { s.inbox.second = { status: 'queued' }; });
+  assert.deepEqual(Object.keys(loadState(root).inbox), ['first', 'second']);
+  store.close();
+});
+
+test('a deduplicated retry commits a previously interrupted append', t => {
+  const root = dir(t), store = new DurableStore(root);
+  const fault = t.mock.method(fs, 'writeFileSync', fd => {
+    fs.writeSync(fd, '{"o":');
+    throw new Error('short write');
+  });
+  const accept = () => store.update(s => { s.inbox.first ??= { status: 'queued' }; });
+  assert.throws(accept, /short write/);
+  fault.mock.restore();
+  accept();
+  assert.equal(loadState(root).inbox.first.status, 'queued');
+  store.close();
+});

@@ -75,6 +75,22 @@ export function renderHumanTask(task, alias) {
   ].filter(Boolean).join('\n');
 }
 
+const TICKET_STATE = { pending: '待处理', delivered: '待处理', acked: '已接单，待回填' };
+/**
+ * One line for an open ticket in 看板 / 每日提醒 (see `openTickets`). `taskId` is
+ * the IM task (A#) that sent it, when known; blocking / fallback tickets keep it
+ * waiting, so the line says so.
+ */
+export function ticketLine(t, now = Date.now()) {
+  const state = t.drafting ? '填写中，草稿未提交' : TICKET_STATE[t.status] || t.status;
+  const waits = t.waitMode === 'parallel' ? (t.taskId ? `${t.taskId} 发出` : '') : `${t.taskId ? `${t.taskId} ` : '任务'}在等你`;
+  const left = t.deadlineAt ? t.deadlineAt - now : Infinity, days = Math.ceil(left / 86_400_000);
+  const expiry = left <= 3 * 86_400_000 ? `，${days <= 1 ? '1 天内' : `${days} 天后`}过期` : '';
+  return `• ${t.alias} · ${state} · ${t.title || '人工工单'}${waits || expiry ? `（${[waits, expiry.slice(1)].filter(Boolean).join('，')}）` : ''}`;
+}
+/** The reply hint under a list of open tickets. */
+export const ticketHint = tickets => tickets.length ? `回复“/respond ${tickets[0].alias} 填写”回填、“/respond ${tickets[0].alias} 拒绝 原因”拒绝，也可以直接告诉我。` : '';
+
 export function parseHumanValue(field, text) {
   if (!text) throw new Error('请填写内容');
   if (field.type === 'bool') {
@@ -101,7 +117,13 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
   if (state.version !== 1) throw new Error('不支持的人工工单状态版本');
   state.completedMessages ??= {};
   let tail = Promise.resolve(), timer, stopped = false, lastScan = 0, lockPath;
-  const persist = () => writeJson(file, state);
+  let savedState = null, writePending = true;
+  const persist = () => {
+    writePending = true;
+    const encoded = JSON.stringify(state);
+    if (encoded !== savedState) { writeJson(file, state); savedState = encoded; }
+    writePending = false;
+  };
   const serial = fn => { const next = tail.then(fn); tail = next.catch(() => {}); return next; };
   const allowed = userId => !allowFrom.length || allowFrom.includes('*') || allowFrom.includes(userId);
   const automatic = !defaultRecipient && !routes.length;
@@ -145,6 +167,8 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
     try {
       const { task } = await inspect(taskId);
       e.status = task.status;
+      // Kept for 看板 / 每日提醒, which read this state without calling the runtime.
+      Object.assign(e, { title: task.title, workspace: task.workspace, sessionId: task.sessionId, waitMode: task.waitMode, deadlineAt: task.deadlineAt });
       if (!OPEN.has(task.status)) {
         if (e.route && e.sent && !e.terminalSent && ['cancelled', 'expired'].includes(task.status)) {
           await send(e.route, `工单 ${e.alias} ${task.title} 已${task.status === 'cancelled' ? '取消' : '过期'}，无需继续执行。`);
@@ -165,6 +189,7 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
         persist(); // Retry registration, never resend after this point.
       }
       await api('human_task.deliver', e.deliveryInput);
+      if (e.status === 'pending') e.status = 'delivered';
       e.registered = true; e.dirty = false; e.attempts = 0; delete e.error; persist();
     } catch (error) {
       e.error = error.message; e.attempts++;
@@ -176,16 +201,17 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
     if (stopped) return;
     const events = (await api('human_task.events', { all: true, cursor: state.cursor, limit: 100 })).data;
     for (const event of events.events) { const e = entry(event.taskId); e.retryAt = 0; e.dirty = true; }
+    const changed = state.cursor !== events.nextCursor || events.events.length > 0;
     state.cursor = events.nextCursor;
-    persist(); // Events are durably queued before the cursor advances on disk.
+    if (changed || writePending) persist(); // Events are durably queued before the cursor advances on disk.
     if (!lastScan || now() - lastScan >= 60_000) {
-      let cursor = 0;
+      let cursor = 0, found = false;
       do {
         const response = await api('human_task.list', { all: true, open: true, limit: 100, cursor });
-        for (const task of response.data.tasks) entry(task.taskId).dirty = true;
+        for (const task of response.data.tasks) { entry(task.taskId).dirty = true; found = true; }
         cursor = response.page?.cursor ?? null;
       } while (cursor != null);
-      lastScan = now(); persist();
+      lastScan = now(); if (found) persist();
     }
     let processed = 0;
     for (const [taskId, e] of Object.entries(state.tasks)) {
@@ -195,6 +221,7 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
         if (++processed >= 10) break;
       }
     }
+    return events.events.length > 0 || Object.values(state.tasks).some(task => !task.finished);
   });
   const authorizedTask = async (taskId, route) => {
     if (!taskId) throw new Error('工单不存在或你无权访问');
@@ -393,6 +420,27 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
       state.origins[id] = { accountId: msg.accountId, userId: msg.fromUserId };
       persist();
     },
+    /**
+     * Open tickets sent to this IM owner (identityOf of a private chat), from
+     * local state only: status follows the runtime within one poll (5 s for
+     * events, a full rescan every minute). Group owners have none.
+     */
+    openTicketOwners() {
+      return new Set(Object.values(state.tasks).filter(e => e.sent && !e.finished && e.route && OPEN.has(e.status))
+        .map(e => JSON.stringify([e.route.accountId, e.route.userId, 'private'])));
+    },
+    openTickets(owner) {
+      let route;
+      try { const [accountId, userId, group] = JSON.parse(owner); if (group !== 'private') return []; route = { accountId, userId }; } catch { return []; }
+      return Object.entries(state.tasks)
+        .filter(([, e]) => !e.finished && e.sent && same(e.route, route) && OPEN.has(e.status))
+        .map(([taskId, e]) => {
+          const draft = state.drafts[draftKey(route, taskId)];
+          return { ticketId: taskId, alias: e.alias, title: e.title, status: e.status, workspace: e.workspace, sessionId: e.sessionId,
+            waitMode: e.waitMode, deadlineAt: e.deadlineAt, drafting: Boolean(draft && (draft.index > 0 || draft.submission)) };
+        })
+        .sort((a, b) => Number(a.alias.slice(1)) - Number(b.alias.slice(1)));
+    },
     async check() {
       const response = await api('human_task.list', { all: true, open: true, limit: 100 });
       const target = defaultRecipient || (automatic && state.autoRecipient);
@@ -415,9 +463,13 @@ export function createHumanTasks({ bot, stateDir, routes = [], defaultRecipient 
         if (live) { lockPath = undefined; throw new Error('人工工单消费者已运行，或锁文件需人工检查'); }
         fs.unlinkSync(lockPath); lockPath = undefined; return this.start();
       }
+      const base = Math.max(1000, pollMs);
+      let delay = base;
       const loop = async () => {
-        try { await tick(); } catch (error) { log.warn(`人工工单轮询失败：${error.message}`); }
-        if (!stopped) timer = setTimeout(loop, Math.max(1000, pollMs));
+        let active = false;
+        try { active = await tick(); } catch (error) { log.warn(`人工工单轮询失败：${error.message}`); }
+        delay = active ? base : Math.min(Math.max(base, 60000), delay * 2);
+        if (!stopped) timer = setTimeout(loop, delay);
       };
       void loop();
     },

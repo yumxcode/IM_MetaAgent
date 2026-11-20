@@ -404,3 +404,37 @@ test('human reentry chooses a saved task draft by ID instead of inheriting an ac
   await turn('提交', 'second'); assert.equal(f.task.status, 'done');
   const complete = f.calls.find(c => c.name === 'human_task.complete'); assert.equal(complete.input.outputs.safe, true);
 });
+
+test('openTickets lists the recipient\'s open tickets from local state, following status, drafts and completion', async t => {
+  const f = fixture(t), service = f.make();
+  const owner = JSON.stringify(['bot-1', 'person-1', 'private']);
+  await service.handle(f.msg('hello')); await service.tick();
+  assert.deepEqual([...service.openTicketOwners()], [owner]);
+  assert.deepEqual(service.openTickets(owner).map(x => [x.alias, x.status, x.title, x.sessionId, x.waitMode, x.drafting]), [['H1', 'delivered', '检查急停', 'session-1', 'blocking', false]]);
+  assert.deepEqual(service.openTickets(JSON.stringify(['bot-1', 'someone-else', 'private'])), []);
+  assert.deepEqual(service.openTickets(JSON.stringify(['bot-1', 'person-1', 'group-1'])), [], 'groups have no tickets');
+  await service.handle(f.msg('/human H1 接单')); f.events.push({ taskId: ID }); await service.tick();
+  assert.equal(service.openTickets(owner)[0].status, 'acked');
+  await service.handle(f.msg('/human H1 填写'));
+  assert.equal(service.openTickets(owner)[0].drafting, false, 'opening the form alone is not a draft');
+  await service.handle(f.msg('是'));
+  assert.equal(service.openTickets(owner)[0].drafting, true);
+  await service.handle(f.msg('提交')); f.events.push({ taskId: ID }); await service.tick();
+  assert.deepEqual(service.openTickets(owner), []);
+  assert.deepEqual([...service.openTicketOwners()], []);
+});
+
+test('idle polls preserve the state file and back off until there is an open ticket', async t => {
+  const f = fixture(t, { status: 'done' });
+  const service = f.make();
+  t.after(() => service.close());
+  assert.equal(await service.tick(), false);
+  const file = path.join(f.directory, 'human-tasks.json');
+  fs.utimesSync(file, 1000, 1000);
+  f.advance(60000);
+  assert.equal(await service.tick(), false);
+  assert.equal(fs.statSync(file).mtimeMs, 1000000);
+  f.task.status = 'pending';
+  f.events.push({ taskId: ID });
+  assert.equal(await service.tick(), true);
+});

@@ -28,7 +28,7 @@ function byteLimit(maxBytes = WEIXIN_MEDIA_MAX_BYTES) {
 }
 
 function assertSize(size, limit, label = "media") {
-  if (size > limit) throw new Error(`${label}: media exceeds ${limit} byte limit`);
+  if (size > limit) throw Object.assign(new Error(`${label}: media exceeds ${limit} byte limit`), { code: "MEDIA_TOO_LARGE", permanent: true });
 }
 
 function requestScope({ timeoutMs = MEDIA_TIMEOUT_MS, signal } = {}, label) {
@@ -98,6 +98,7 @@ export async function uploadBufferToCdn({ buf, uploadParam, uploadFullUrl, uploa
       if (res.status >= 400 && res.status < 500) {
         const err = new Error(`${label}: CDN upload client error ${res.status}`);
         err.code = "MEDIA_CLIENT_ERROR";
+        err.status = res.status;
         throw err;
       }
       if (res.status !== 200) throw new Error(`${label}: CDN upload server status ${res.status}`);

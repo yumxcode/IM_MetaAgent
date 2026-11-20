@@ -139,7 +139,7 @@ test("cursor persists, server polling timeout updates, and handler failures do n
   assert.deepEqual(seen, ["first", "second"]);
   assert.equal(requests[0].getUpdatesBuf, "loaded");
   assert.equal(requests[1].getUpdatesBuf, "updated");
-  assert.equal(requests[1].timeoutMs, 48000);
+  assert.equal(requests[1].timeoutMs, 53000);
 });
 
 test("custom paused state without a guard entry sleeps instead of spinning", async () => {
@@ -176,4 +176,30 @@ test('aborting halfway through a durable batch does not acknowledge unseen messa
     onMessage: () => controller.abort(), sleepFn: async () => {},
   });
   assert.equal(commits, 0);
+});
+
+test('a healthy network response only clears an inbox outage after a committed batch', async () => {
+  const controller = new AbortController(), events = [];
+  let attempts = 0;
+  await startPolling({ baseUrl: BASE, accountId: ACCOUNT, abortSignal: controller.signal, ackAfterHandle: true,
+    getUpdatesFn: async () => ({ ret: 0, get_updates_buf: 'new', msgs: [{}] }),
+    onMessage: () => { if (++attempts < 4) throw new Error('inbox unavailable'); },
+    onError: (_, info) => events.push(info.phase), saveSyncBuf: () => events.push('commit'),
+    sleepFn: async ms => events.push(ms), onHealthy: () => { events.push('recovered'); controller.abort(); },
+  });
+  assert.deepEqual(events, ['inbox', 2000, 'inbox', 2000, 'inbox', 30000, 'commit', 'recovered']);
+});
+
+test('a local poll timeout leaves the cursor and outage intact until a server response arrives', async t => {
+  const controller = new AbortController(), events = [];
+  let count = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    if (++count <= 2) return new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true }));
+    return new Response(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'healthy' }));
+  });
+  await startPolling({ baseUrl: BASE, accountId: ACCOUNT, abortSignal: controller.signal, longPollTimeoutMs: 5,
+    saveSyncBuf: buf => events.push(buf), sleepFn: async () => {}, onError: error => events.push(error.name),
+    onHealthy: () => { events.push('recovered'); controller.abort(); },
+  });
+  assert.deepEqual(events, ['WeixinTimeoutError', 'WeixinTimeoutError', 'healthy', 'recovered']);
 });

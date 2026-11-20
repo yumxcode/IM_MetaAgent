@@ -271,3 +271,16 @@ test("close stops the managed executor exactly once", async () => {
   await f.console_.close();
   assert.equal(f.calls.managerStops, 1);
 });
+
+test("metered ops separates controller spend from detached wake allowances", async () => {
+  let charged;
+  const f = fixture({ consoleOptions: { additionalBudgetUsd: 2, maxRunning: 2, onCost: cost => { charged = cost; } } });
+  await f.console_.turn("查看进度");
+  assert.equal(f.calls.sessionConfigs[0].maxBudgetUsd, 1.11);
+  assert.ok(Math.abs(charged - 0.31) < 1e-7);
+  const authorize = f.calls.serviceOptions[0].authorize;
+  const wake = id => authorize({ capability: "ops.task.run", impact: { expectedWakeId: id } });
+  await wake("one"); await wake("one"); await wake("two");
+  await assert.rejects(wake("three"), /额度/);
+  await f.console_.close();
+});

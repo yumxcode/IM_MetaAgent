@@ -108,7 +108,7 @@ function textItem(text) {
 export async function sendText(opts = {}) {
   const { baseUrl, token, to, text, contextToken, timeoutMs, routeTag, runId, signal, onSent, clientId } = opts;
   if (!contextToken) log.warn("sendText: no contextToken", { to });
-  const plain = markdownToPlainText(text);
+  const plain = opts.verbatim ? text : markdownToPlainText(text);
   const req = buildMessageReq({ to, itemList: plain ? [textItem(plain)] : [], contextToken, runId, clientId });
   const resp = await sendMessageApi({ baseUrl, token, msg: req.msg, timeoutMs, routeTag, signal });
   const result = { messageId: req.msg.client_id, serverMessageId: resp?.message_id };
@@ -128,8 +128,8 @@ async function sendMediaItem(opts) {
   const { baseUrl, token, to, text, mediaItem, contextToken, timeoutMs, routeTag, runId, signal, onSent, sourceMediaPath } = opts;
   if (!contextToken) log.warn("sendMedia: no contextToken", { to });
   let result;
-  if (text) await sendText({ ...opts, onSent: async record => onSent?.({ ...record, sourceMediaPath: undefined }) });
-  const req = buildMessageReq({ to, itemList: [mediaItem], contextToken, runId });
+  if (text) await sendText({ ...opts, clientId: opts.clientId && `${opts.clientId}:caption`, onSent: async record => onSent?.({ ...record, sourceMediaPath: undefined }) });
+  const req = buildMessageReq({ to, itemList: [mediaItem], contextToken, runId, clientId: opts.clientId });
   const resp = await sendMessageApi({ baseUrl, token, msg: req.msg, timeoutMs, routeTag, signal });
   result = { messageId: req.msg.client_id, serverMessageId: resp?.message_id };
   await onSent?.({ ...result, body: mediaItem.voice_item?.text || text || "", sourceMediaPath, mediaName: mediaItem.file_item?.file_name });

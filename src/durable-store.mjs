@@ -8,7 +8,7 @@ export function readState(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
-function fsyncDirectory(directory) {
+export function fsyncDirectory(directory) {
   let fd;
   try { fd = fs.openSync(directory, 'r'); fs.fsyncSync(fd); }
   catch (error) { if (!['EINVAL', 'ENOTSUP', 'EBADF', 'EPERM', 'EISDIR'].includes(error.code)) throw error; }
@@ -146,13 +146,17 @@ export class DurableStore {
   onChange(listener) { this.listeners.push(listener); }
 
   update(fn, { lazy = false } = {}) {
+    if (this.closing) throw new Error('IM store is closed');
     if (this.txn) return fn(this.txn.root); // nested: part of the outer update
     const txn = this.txn = new Transaction(this.state);
     let result;
     try { result = fn(txn.root); }
     catch (error) { txn.rollback(); throw error; }
     finally { this.txn = null; }
-    if (!txn.dirty.size) return result;
+    if (!txn.dirty.size) {
+      if (!lazy && !this.batchDepth) this.flush();
+      return result;
+    }
     for (const [key, entry] of txn.dirty) this.pending.set(key, entry);
     for (const [collection, key] of txn.dirty.values()) {
       const value = collection === null ? this.state[key] : this.state[collection]?.[key];
@@ -170,13 +174,14 @@ export class DurableStore {
     finally { if (--this.batchDepth === 0) this.flush(); }
   }
   scheduleLazy() {
-    if (this.lazyTimer || !this.fd) return;
+    if (this.lazyTimer || this.fd === undefined) return;
     this.lazyTimer = setTimeout(() => { this.lazyTimer = null; try { this.flush(); } catch { /* retried on the next commit */ } }, this.lazyMs);
     this.lazyTimer.unref?.();
   }
   /** Append every pending record as one journal line (one fsync). */
-  flush() {
-    if (!this.pending.size || !this.fd) return;
+  flush({ compact = true } = {}) {
+    if (!this.pending.size) return;
+    if (this.fd === undefined) throw new Error('IM journal is unavailable');
     if (this.lazyTimer) { clearTimeout(this.lazyTimer); this.lazyTimer = null; }
     const top = [], records = [];
     for (const [collection, key] of this.pending.values()) {
@@ -186,12 +191,18 @@ export class DurableStore {
     }
     const ops = [...top, ...records];
     const line = `${JSON.stringify({ o: ops })}\n`;
-    fs.writeSync(this.fd, line); fs.fsyncSync(this.fd);
+    // A short append (e.g. disk full) must not become a corrupt middle line
+    // when the same unacknowledged update is retried.
+    if (this.repairOffset !== undefined) fs.ftruncateSync(this.fd, this.repairOffset);
+    this.repairOffset = this.journalBytes;
+    fs.writeFileSync(this.fd, line);
+    fs.fsyncSync(this.fd);
+    this.repairOffset = undefined;
     this.pending.clear();
     const bytes = Buffer.byteLength(line);
     this.journalBytes += bytes; this.journalLines++; this.stats.commits++; this.stats.journalBytesWritten += bytes;
     if (this.verify) this.checkShadow(ops);
-    if (this.journalBytes > Math.max(this.compactBytes, this.stats.snapshotBytes / 2) || this.journalLines > this.compactLines) this.snapshot();
+    if (compact && (this.journalBytes > Math.max(this.compactBytes, this.stats.snapshotBytes / 2) || this.journalLines > this.compactLines)) this.snapshot();
   }
   checkShadow(ops) {
     applyOps(this.shadow, JSON.parse(JSON.stringify(ops)));
@@ -213,12 +224,14 @@ export class DurableStore {
   }
   /** Rewrite the snapshot from memory and start an empty journal. */
   snapshot() {
+    this.flush({ compact: false });
     const text = JSON.stringify(this.state);
     atomicWriteText(this.file, text);
     // The snapshot now holds everything; an older journal replayed on top of it is harmless (whole-record ops).
-    if (this.fd !== undefined) { fs.closeSync(this.fd); this.fd = undefined; }
-    atomicWriteText(this.journal, '');
-    if (!this.closing) this.fd = fs.openSync(this.journal, 'a', 0o600);
+    // Keep the append handle valid even if compaction fails. Once the snapshot
+    // is durable, truncating its journal is safe on either side of a crash.
+    if (this.fd === undefined) atomicWriteText(this.journal, '');
+    else { fs.ftruncateSync(this.fd, 0); this.journalBytes = 0; fs.fsyncSync(this.fd); }
     this.pending.clear(); this.journalBytes = 0; this.journalLines = 0;
     this.stats.snapshots++; this.stats.snapshotBytes = Buffer.byteLength(text);
     if (this.verify) this.shadow = JSON.parse(text);

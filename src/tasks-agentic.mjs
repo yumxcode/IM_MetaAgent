@@ -78,6 +78,9 @@ export function createTasksAgenticConsole(opts = {}) {
   let manager;
   let closed = false;
   let announced = false;
+  const workerWakes = new Set();
+  const workerBudget = opts.additionalBudgetUsd > 0 ? opts.additionalBudgetUsd / (2 * maxRunning) : 0;
+  const controllerBudget = workerBudget ? opts.additionalBudgetUsd / 2 : Infinity;
   let turnTail = Promise.resolve();
 
   const assertOpen = () => {
@@ -104,13 +107,27 @@ export function createTasksAgenticConsole(opts = {}) {
     if (manager) return manager;
     native ??= await loadRuntime();
     // Workers read their own provider profile; never forward controller credentials.
-    manager = new native.TaskManager({ maxRunning, explicitAdmission: true,
-      launcher: native.createSubprocessManagedWorkerLauncher({ cli: {}, entryPath: location.entryPath }) });
+    const launch = native.createSubprocessManagedWorkerLauncher({ cli: {}, entryPath: location.entryPath });
+    const launcher = request => {
+      if (!workerBudget) return launch(request);
+      if (!workerWakes.has(request.wakeId)) throw new Error('此次唤醒没有运维额度');
+      // The public launcher is synchronous and copies process.env into the child's env.
+      const key = 'META_AGENT_AUTO_MAX_BUDGET_USD', previous = process.env[key];
+      process.env[key] = String(workerBudget);
+      try { return launch(request); }
+      finally { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; }
+    };
+    manager = new native.TaskManager({ maxRunning, explicitAdmission: true, launcher });
     await manager.start();
     return manager;
   };
 
   const authorize = async request => {
+    if (workerBudget && request.capability === 'ops.task.run') {
+      const wake = request.impact?.expectedWakeId;
+      if (!wake || (!workerWakes.has(wake) && workerWakes.size >= maxRunning)) throw new Error('本轮运维的后台执行额度已用完');
+      workerWakes.add(wake);
+    }
     if (AUTO_AUTHORIZED.has(request.capability)) return;
     if (request.capability === 'ops.studio.control' && allowStudioControl) return;
     const error = new Error(`微信控制台未授权 ${request.capability}：该操作影响范围较大，请在终端运行 ${resolvedCli.cli} tasks --agentic 并确认执行。`);
@@ -127,6 +144,7 @@ export function createTasksAgenticConsole(opts = {}) {
   const runTurn = async (prompt, signal) => {
     assertOpen();
     const text = String(prompt ?? '').trim() || DEFAULT_PROMPT;
+    workerWakes.clear();
     await ensureManager();
     native ??= await loadRuntime();
     store ??= new native.TasksAgenticSessionStore({ workspaces, profile }, opsRoot);
@@ -136,7 +154,7 @@ export function createTasksAgenticConsole(opts = {}) {
       let session;
       try {
         session = new native.AgenticSession({ sessionId: handle.meta.sessionId, initialMessages: handle.messages, tools,
-          maxTurns, maxBudgetUsd, initialCostUsd: handle.meta.costUsd,
+          maxTurns, maxBudgetUsd: Math.min(maxBudgetUsd, (handle.meta.costUsd || 0) + controllerBudget), initialCostUsd: handle.meta.costUsd,
           projectDir: workspaces?.[0] ?? process.cwd(), trajectory: { enabled: false }, debugMode: false,
           systemPrompt: CONTROLLER_SYSTEM_PROMPT });
       } catch (error) {
@@ -169,7 +187,11 @@ export function createTasksAgenticConsole(opts = {}) {
       } catch (error) {
         outcome = { ok: false, error: clip(error?.message ?? String(error), 1200) };
       } finally {
-        try { await handle.save(session.getMessages(), session.getEstimatedCost()); }
+        try {
+          const total = session.getEstimatedCost();
+          if (Number.isFinite(total)) opts.onCost?.(Math.max(0, total - (handle.meta.costUsd || 0)) + workerWakes.size * workerBudget);
+          await handle.save(session.getMessages(), total);
+        }
         finally { try { await session.dispose(); } catch { /* best-effort */ } }
       }
       return { ...outcome, meta: handle.meta, resumed: handle.resumed, rotated: handle.rotated };

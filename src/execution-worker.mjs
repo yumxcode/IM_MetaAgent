@@ -23,10 +23,15 @@ export async function runWorker(directory, { adapterFactory } = {}) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   process.once('SIGTERM', abort); process.once('SIGINT', abort);
-  let eventCount = 0;
+  let eventCount = 0, lastSessionId;
   const declared = [];
+  let nextHeartbeat = 0;
   const heartbeat = () => {
-    atomicWrite(path.join(directory, 'heartbeat.json'), { pid: process.pid, id: job.id, at: Date.now() });
+    const at = Date.now();
+    if (at >= nextHeartbeat) {
+      atomicWrite(path.join(directory, 'heartbeat.json'), { pid: process.pid, id: job.id, at });
+      nextHeartbeat = at + 60000;
+    }
     if (fs.existsSync(path.join(directory, 'cancel.json'))) controller.abort();
   };
   heartbeat();
@@ -58,7 +63,10 @@ export async function runWorker(directory, { adapterFactory } = {}) {
       const adapter = adapterFactory ? await adapterFactory() : new (await import('./runtime-adapter.mjs')).RuntimeAdapter();
       result = await adapter.execute(job, { signal: controller.signal, onEvent(event) {
         // Persist identity and the latest progress; avoid an unbounded transcript copy.
-        if (event.sessionId) atomicWrite(path.join(directory, 'session.json'), { sessionId: event.sessionId });
+        if (event.sessionId && event.sessionId !== lastSessionId) {
+          atomicWrite(path.join(directory, 'session.json'), { sessionId: event.sessionId });
+          lastSessionId = event.sessionId;
+        }
         if (event.type === 'result' && Array.isArray(event.artifacts)) { declared.length = 0; declared.push(...event.artifacts.filter(p => typeof p === 'string').slice(0, 200)); }
         if (++eventCount % 10 === 0 || ['tool_use', 'result'].includes(event.type)) {
           atomicWrite(path.join(directory, 'progress.json'), { at: Date.now(), type: event.type,
@@ -69,7 +77,7 @@ export async function runWorker(directory, { adapterFactory } = {}) {
   } catch (error) { result = { ok: false, text: '', subtype: controller.signal.aborted ? 'cancelled' : 'worker_error', errors: [error.message] }; }
   finally { clearInterval(timer); process.removeListener('SIGTERM', abort); process.removeListener('SIGINT', abort); }
   // A hand-off ran nothing here: files changing in the workspace belong to the runtime's turn.
-  if (['auto', 'talk'].includes(job.kind) && job.workspace && result.subtype !== 'handed_off') {
+  if (['auto', 'talk', 'scheduled'].includes(job.kind) && job.workspace && result.subtype !== 'handed_off') {
     // Files are reported, not sent, here: the bot applies size/count limits and owns delivery.
     try {
       if (job.kind === 'talk') declared.push(...outboxFiles(job.workspace, startedAt - 1000));

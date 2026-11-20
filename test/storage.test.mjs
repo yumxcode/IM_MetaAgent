@@ -73,7 +73,7 @@ test('records written by 1.5.0 shrink once on upgrade', async t => {
     outbox: { o1: { id: 'o1', owner, status: 'sent', text: 'hello', receipt: { messageId: 'm' } }, o2: { id: 'o2', owner, status: 'sent', text: 't'.repeat(2000), ref: { kind: 'task_result', refId: 'A1' } } } }));
   const f = fixture(t, {}, root);
   const state = f.app.store.state;
-  assert.equal(state.storeVersion, 2);
+  assert.equal(state.storeVersion, 3);
   assert.deepEqual(state.inbox.i1.msg, { accountId: 'b', fromUserId: 'u', messageId: '1', commandText: 'hi', inboxId: 'i1' });
   assert.equal(state.executions.e1.runtime, undefined); assert.equal(state.executions.e1.schedules, undefined);
   assert.ok(state.executions.e1.prompt.length <= 121); assert.ok(state.executions.e1.result.text.length <= 101);
@@ -117,4 +117,29 @@ test('retention clears old chat files and scheduled runs; isolated task folders 
   assert.throws(() => f.app.store.update(state => f.app.runTask(state, { id: 'x', owner }, state.tasks.A1, { intent: 'continue', prompt: 'go' })), /已按保留策略清理/);
   // Removed entries were folded into a fresh snapshot.
   assert.equal(fs.readFileSync(path.join(f.root, 'state.journal'), 'utf8'), '');
+});
+
+test('execution cleanup retains a pending attachment until delivery', async t => {
+  const f = fixture(t), msg = f.msg('报告'), owner = identityOf(msg);
+  const file = write(path.join(f.app.root, 'outbox-files', 'e1', 'report.pdf'));
+  f.app.store.update(s => {
+    s.contacts[owner] = { token: 't' };
+    s.executions.e1 = { id: 'e1', status: 'succeeded', completedAt: f.time };
+    f.app.addFile(s, msg, { name: 'report.pdf', path: file }, 'report');
+  });
+  const ids = [];
+  f.app.bot.sendFileAttachment = async opts => {
+    ids.push(opts.clientId);
+    if (ids.length === 1) throw new Error('lost response');
+    assert.equal(fs.readFileSync(opts.filePath, 'utf8'), 'x');
+  };
+  await f.app.flushOutbox();
+  f.advance(8 * DAY);
+  f.app.prune();
+  assert.equal(f.app.store.state.executions.e1, undefined);
+  await f.app.flushOutbox();
+  assert.equal(Object.values(f.app.store.state.outbox)[0].status, 'sent');
+  assert.ok(ids[0]); assert.deepEqual(ids, [ids[0], ids[0]]);
+  f.app.prune();
+  assert.equal(fs.existsSync(file), false);
 });

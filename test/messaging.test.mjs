@@ -55,12 +55,13 @@ test("sendText preserves code/table content, metadata and lossless server IDs", 
 test("caption is a separate text message before media, carrying run ID on both", async (t) => {
   const calls = sentFetch(t, ["9007199254740992", "9007199254740993"]);
   const records = [];
-  const result = await sendImage({ ...opts, uploaded, text: "caption", sourceMediaPath: "/tmp/source.png", onSent: (record) => records.push(record) });
+  const result = await sendImage({ ...opts, uploaded, text: "caption", clientId: "im:stable", sourceMediaPath: "/tmp/source.png", onSent: (record) => records.push(record) });
   assert.equal(calls.length, 2);
   assert.equal(calls[0].payload.msg.item_list[0].type, 1);
   assert.equal(calls[1].payload.msg.item_list[0].type, 2);
   assert.ok(calls.every((call) => call.payload.msg.run_id === opts.runId));
   assert.equal(records[0].sourceMediaPath, undefined);
+  assert.deepEqual(calls.map(c => c.payload.msg.client_id), ["im:stable:caption", "im:stable"]);
   assert.equal(records[1].sourceMediaPath, "/tmp/source.png");
   assert.equal(result.serverMessageId, "9007199254740993");
 });

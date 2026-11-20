@@ -183,7 +183,7 @@ test('local file bounds are checked from stat before upload; directories are rej
     await handle.close();
     let calls = 0;
     await fakeFetch(async () => { calls++; throw new Error('unexpected fetch'); }, async () => {
-      await assert.rejects(uploadFileAttachment({ filePath: file, toUserId: 'user', opts: {} }), /exceeds/);
+      await assert.rejects(uploadFileAttachment({ filePath: file, toUserId: 'user', opts: {} }), { code: 'MEDIA_TOO_LARGE', permanent: true });
       await assert.rejects(uploadFileAttachment({ filePath: dir, toUserId: 'user', opts: {} }), /regular file/);
     });
     assert.equal(calls, 0);

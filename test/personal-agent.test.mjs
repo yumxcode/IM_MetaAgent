@@ -268,7 +268,7 @@ test('/new starts a fresh chat context; work tasks are untouched', async t => {
 test('/tasks lists and inspects only the sender\'s own tasks', async t => {
   const f = fixture(t); f.send('auto', '私人工作'); await f.app.tick();
   f.app.accept(f.msg('/tasks')); f.app.accept(f.msg('/tasks inspect A1', { fromUserId: 'u2' })); await f.app.tick(); await f.app.flushOutbox();
-  assert.ok(f.sent.some(s => s.to === 'u' && /A1 · running · 私人工作/.test(s.text)));
+  assert.ok(f.sent.some(s => s.to === 'u' && /A1 · 运行中 · 私人工作/.test(s.text)));
   assert.ok(f.sent.some(s => s.to === 'u2' && /不属于/.test(s.text)));
 });
 
@@ -325,4 +325,86 @@ test('unknown decision cannot create a new execution by posing as an approval', 
   const f=fixture(t); f.send('auto','work'); await f.app.tick();
   f.app.accept(f.msg('决定 A1 同意')); await f.app.tick();
   assert.equal(f.launches.length,1);
+});
+
+test('a failed attachment waits independently and survives restart without losing the next message', async t => {
+  const f = fixture(t);
+  const attachment = f.msg('请阅读', { mediaItem: { type: 4, file_item: { media: { encrypt_query_param: 'p' } } } });
+  const source = path.join(f.root, 'source.pdf');
+  fs.writeFileSync(source, 'hello');
+  f.app.bot.downloadInboundMedia = async () => { throw new Error('offline'); };
+  f.app.accept(attachment); f.app.accept(f.msg('/tasks'));
+  await f.app.tick(); await f.app.tick();
+  assert.equal(Object.values(f.app.store.state.inbox).find(i => i.msg.commandText === '/tasks').status, 'done');
+  await f.restart(); f.app.accept(attachment);
+  let staging, stagedInode;
+  f.app.bot.downloadInboundMedia = async (msg, directory) => {
+    staging = directory;
+    const staged = path.join(staging, 'download.pdf');
+    fs.copyFileSync(source, staged);
+    stagedInode = fs.statSync(staged).ino;
+    assert.equal(msg.mediaItem.file_item.media.encrypt_query_param, 'p');
+    Object.assign(msg, { mediaPath: staged, mediaType: 'application/pdf', fileName: 'source.pdf' });
+  };
+  f.advance(6000); await f.app.tick(); await f.app.tick();
+  const recovered = Object.values(f.app.store.state.inbox).find(i => i.msg.commandText === '请阅读');
+  assert.equal(recovered.status, 'done'); assert.equal(recovered.download, undefined);
+  assert.equal(fs.readFileSync(recovered.msg.mediaPath, 'utf8'), 'hello');
+  assert.equal(fs.statSync(recovered.msg.mediaPath).ino, stagedInode);
+  assert.equal(fs.existsSync(staging), false);
+  assert.equal(fs.existsSync(source), true);
+  assert.equal(Object.keys(f.app.store.state.inbox).length, 2);
+});
+
+test('an unavailable attachment produces one terminal notice and does not run its prompt', async t => {
+  const f = fixture(t);
+  let attempts = 0;
+  f.app.bot.downloadInboundMedia = async () => { attempts++; throw new Error('unavailable'); };
+  const msg = f.msg('/auto 读文件', { mediaItem: { type: 4, file_item: { media: { encrypt_query_param: 'p' } } } });
+  f.app.accept(msg);
+  for (let i = 0; i < 5; i++) {
+    await f.app.tick();
+    await new Promise(resolve => setImmediate(resolve));
+    f.advance(60000);
+  }
+  await f.restart();
+  f.app.accept(msg); await f.app.tick(); await f.app.flushOutbox();
+  assert.equal(attempts, 5);
+  assert.equal(f.launches.length, 0);
+  assert.equal(f.sent.filter(m => /请重新发送附件/.test(m.text)).length, 1);
+});
+
+test('workspace validation accepts a state-root alias while retaining descendant checks', t => {
+  const f = fixture(t);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'im-alias-'));
+  t.after(() => fs.rmSync(base, { force: true, recursive: true }));
+  const alias = path.join(base, 'state');
+  fs.symlinkSync(f.app.root, alias);
+  assert.equal(f.app.checkWorkspace(path.join(alias, 'workspaces', 'A1')), path.join(f.app.root, 'workspaces', 'A1'));
+  fs.symlinkSync(base, path.join(alias, 'escape'));
+  assert.throws(() => f.app.checkWorkspace(path.join(alias, 'escape', 'child')), /符号链接/);
+});
+
+test('idea notebook survives restart and /new, deduplicates inbound messages and scopes reads and deletes', async t => {
+  const f = fixture(t);
+  const send = async (text, fromUserId = 'u') => {
+    f.app.accept(f.msg(text, { fromUserId }));
+    await f.app.tick(); await f.app.flushOutbox();
+    return f.sent.at(-1).text;
+  };
+  const body = '给散步路线加个收藏夹\n**留住当时的想法**';
+  const original = f.msg(`记个想法：${body}`);
+  f.app.accept(original); await f.restart(); f.app.accept(original);
+  await f.app.tick(); await f.app.flushOutbox();
+  assert.equal(Object.keys(f.app.store.state.ideas).length, 1);
+  await send('/new');
+  assert.ok((await send('调出已记的idea')).includes(`I1 · ${body}`));
+  assert.equal(f.sent.at(-1).verbatim, true);
+  assert.match(await send('/idea', 'u2'), /空的/);
+  assert.match(await send('删除想法 I1', 'u2'), /没有 I1/);
+  assert.match(await send('/idea delete i1'), /已删除想法 I1/);
+  await f.restart(); f.app.accept(original); await f.app.tick();
+  assert.match(await send('想法本'), /空的/);
+  assert.match(await send('/idea 下一条'), /I2/);
+  assert.equal(f.launches.length, 0);
 });

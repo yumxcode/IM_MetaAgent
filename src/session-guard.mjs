@@ -52,9 +52,9 @@ export function getRemainingPauseMs(accountId) {
 export function assertSessionActive(accountId) {
   if (isSessionPaused(accountId)) {
     const remainingMin = Math.ceil(getRemainingPauseMs(accountId) / 60_000);
-    throw new Error(
+    throw Object.assign(new Error(
       `session paused for accountId=${accountId}, ${remainingMin} min remaining (errcode ${SESSION_EXPIRED_ERRCODE})`,
-    );
+    ), { code: 'SESSION_PAUSED' });
   }
 }
 
