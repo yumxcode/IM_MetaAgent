@@ -215,8 +215,8 @@ const cap=argv[1],input=JSON.parse(argv[argv.indexOf('--input')+1]),yes=argv.inc
 fs.appendFileSync(log,JSON.stringify({cap,input,yes})+'\\n');
 const out=d=>{process.stdout.write(JSON.stringify({ok:true,data:d}));},fail=(code,message)=>{process.stdout.write(JSON.stringify({ok:false,error:{code,message}}));process.exit(1);};
 if(cap==='task.inspect'){const t=st.task;out({task:t,actions:{run:{allowed:!!t.wake&&['parked','overdue'].includes(t.status),expectedWakeId:t.wake&&t.wake.wakeId}}});}
-else if(cap==='task.steer'){if(st.task.status==='needs-decision'){st.task.status='parked';st.task.wake.fireAt=Date.now();}st.steered=(st.steered||[]).concat(input.text);fs.writeFileSync(file,JSON.stringify(st));out({state:'queued'});}
-else if(cap==='task.run'){if(st.runError)fail(st.runError,'no slot');st.task.status='running';fs.writeFileSync(file,JSON.stringify(st));out({state:'running'});}
+else if(cap==='task.steer'){if(st.task.status==='needs-decision'){st.task.status='parked';if(st.nextWake)st.task.wake.wakeId=st.nextWake;st.task.wake.fireAt=Date.now();}st.steered=(st.steered||[]).concat(input.text);fs.writeFileSync(file,JSON.stringify(st));out({state:'queued'});}
+else if(cap==='task.run'){if(st.runError)fail(st.runError,'no slot');st.task.status='running';fs.writeFileSync(file,JSON.stringify(st));out({state:st.runState||'running'});}
 else fail('NOT_FOUND','?');`);
   return { bin, calls: () => fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)), state: () => JSON.parse(fs.readFileSync(file, 'utf8')) };
 }
@@ -252,8 +252,8 @@ test('without a free slot the decision stays queued; a timer park gets the suppl
   const root = temp(t), adapter = new RuntimeAdapter();
   const busy = handoffRuntime(root, { runError: 'CAPACITY_EXHAUSTED', task: { status: 'needs-decision', wake: { wakeId: 'w', fireAt: Date.now() + 1e9 } } });
   const queued = await adapter.handOff({ id: 'e2', intent: 'steer', prompt: '用 prod', workspace: root, resumeSessionId: 's', expectedWakeId: 'w', runtime: { bin: busy.bin } });
-  assert.equal(queued.handoff.state, 'queued'); assert.equal(queued.handoff.runError, 'CAPACITY_EXHAUSTED');
-  assert.equal(queued.text, '决定已送达，已排队，runtime 调度器（tasks --manage 或 auto-scheduler）有空位时恢复执行。');
+  assert.equal(queued.handoff.state, 'due'); assert.equal(queued.handoff.runError, 'CAPACITY_EXHAUSTED');
+  assert.equal(queued.text, '决定已送达，已到唤醒时间，等待调度器处理。');
 
   const root2 = temp(t), fireAt = Date.UTC(2030, 0, 1, 3, 30);
   const timer = handoffRuntime(root2, { runError: 'CAPACITY_EXHAUSTED', task: { status: 'parked', wake: { wakeId: 'w2', fireAt } } });
@@ -278,4 +278,27 @@ test('one runtime root selects the same CLI for every route', () => {
   assert.equal(adapter.settings('auto').bin, '/local/runtime/dist/cli.mjs');
   assert.equal(adapter.settings('tasks').bin, '/local/runtime/dist/cli.mjs');
   assert.equal(new RuntimeAdapter({ env: { META_AGENT_RUNTIME_DIR: '/local/runtime', META_AGENT_CLI: 'meta-agent-glm' } }).settings('talk').bin, '/local/runtime/dist/cli-glm.mjs');
+});
+
+
+test('handoff preserves scheduler receipts and only expedites the inspected decision', async t => {
+  const adapter = new RuntimeAdapter();
+  for (const [runState, nextWake, expected] of [['handedOff', null, 'handedOff'], ['unknown', null, 'unknown'], ['queued', null, 'queued'], ['running', 'new-wake', 'unknown']]) {
+    const root = temp(t);
+    const rt = handoffRuntime(root, { runState, nextWake, task: { status: 'needs-decision', wake: { wakeId: 'w' } } });
+    const result = await adapter.handOff({ id: 'test', workspace: root, resumeSessionId: 's', expectedWakeId: 'w', intent: 'steer', prompt: '继续', runtime: { bin: rt.bin } });
+    assert.equal(result.handoff.state, expected);
+    assert.equal(rt.calls().some(c => c.cap === 'task.run'), !nextWake);
+  }
+});
+
+test('recovery requires a successful result from the requested session', async t => {
+  const root = temp(t), adapter = new RuntimeAdapter();
+  adapter.inspectTask = async () => ({ task: { status: 'finished' } });
+  for (const [sessionId, isError] of [['old', false], ['other', false], ['old', true]]) {
+    const bin = script(root, `console.log(JSON.stringify(${JSON.stringify({ type: 'result', subtype: isError ? 'error_during_execution' : 'success', sessionId, isError })}));`);
+    const result = await adapter.execute({ kind: 'auto', intent: 'new_goal', prompt: 'next', workspace: root, resumeSessionId: 'old', runtime: { bin } });
+    assert.equal(Boolean(result.recoveryValidated), sessionId === 'old' && !isError);
+    assert.equal(result.ok, sessionId === 'old' && !isError);
+  }
 });

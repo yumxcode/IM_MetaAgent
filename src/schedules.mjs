@@ -41,16 +41,81 @@ function dayMatches(cron, date) {
   return domOk || dowOk; // Vixie cron: restricted dom and dow are OR-ed.
 }
 
+const DOW_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function nextInSet(set, min) {
+  let best = Infinity;
+  for (const v of set) if (v >= min && v < best) best = v;
+  return best === Infinity ? null : best;
+}
+function zonedCronParts(fmt, ms) {
+  let y = 0, mo = 0, d = 0, h = 0, mi = 0, dow = 0;
+  for (const p of fmt.formatToParts(ms)) {
+    if (p.type === 'year') y = Number(p.value);
+    else if (p.type === 'month') mo = Number(p.value);
+    else if (p.type === 'day') d = Number(p.value);
+    else if (p.type === 'hour') h = Number(p.value);
+    else if (p.type === 'minute') mi = Number(p.value);
+    else if (p.type === 'weekday') dow = DOW_NAMES.indexOf(p.value);
+  }
+  return { y, mo, d, h, mi, dow };
+}
+function fromZonedCron(y, mo, d, h, mi, fmt) {
+  const target = Date.UTC(y, mo - 1, d, h, mi, 0);
+  let guess = target, prev = null;
+  for (let i = 0; i < 4; i++) {
+    const z = zonedCronParts(fmt, guess);
+    const diff = target - Date.UTC(z.y, z.mo - 1, z.d, z.h, z.mi, 0);
+    if (!diff) break;
+    const next = guess + diff;
+    // DST spring-forward gap oscillates between the hour before and after; resolve forward.
+    if (next === prev) { guess = Math.max(guess, next); break; }
+    prev = guess;
+    guess = next;
+  }
+  // On a DST fall-back overlap, prefer the earlier instant with the same wall clock.
+  const earlier = guess - 3600000;
+  const ez = zonedCronParts(fmt, earlier);
+  if (ez.y === y && ez.mo === mo && ez.d === d && ez.h === h && ez.mi === mi) return earlier;
+  return guess;
+}
+
 /** Next local time strictly after `after` (ms) matching the cron, or null within ~366 days. */
 export function nextCronTime(exprOrCron, after, { timeZone } = {}) {
   const cron = typeof exprOrCron === 'string' ? parseCron(exprOrCron) : exprOrCron;
   if (timeZone) {
-    const fmt = new Intl.DateTimeFormat('en-US', { timeZone, minute: 'numeric', hour: 'numeric', hourCycle: 'h23', day: 'numeric', month: 'numeric', weekday: 'short' });
-    for (let at = Math.floor(after / 60000) * 60000 + 60000; at <= after + 367 * 86400000; at += 60000) {
-      const p = Object.fromEntries(fmt.formatToParts(at).map(x => [x.type, x.value]));
-      const dom = cron.dom.has(Number(p.day)), dow = cron.dow.has(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday));
-      const day = cron.domAny ? dow : cron.dowAny ? dom : dom || dow;
-      if (cron.minute.has(Number(p.minute)) && cron.hour.has(Number(p.hour)) && cron.month.has(Number(p.month)) && day) return at;
+    const fmt = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', weekday: 'short', hourCycle: 'h23' });
+    const limit = after + 367 * 86400000;
+    const firstMonth = nextInSet(cron.month, 1);
+    let at = Math.floor(after / 60000) * 60000 + 60000;
+    while (at <= limit) {
+      const z = zonedCronParts(fmt, at);
+      if (!cron.month.has(z.mo)) {
+        const nextMo = nextInSet(cron.month, z.mo + 1);
+        const target = nextMo !== null ? fromZonedCron(z.y, nextMo, 1, 0, 0, fmt) : fromZonedCron(z.y + 1, firstMonth, 1, 0, 0, fmt);
+        at = Math.max(at + 60000, Math.floor(target / 60000) * 60000);
+        continue;
+      }
+      const domOk = cron.dom.has(z.d), dowOk = cron.dow.has(z.dow);
+      const dayOk = (cron.domAny && cron.dowAny) ? true : cron.domAny ? dowOk : cron.dowAny ? domOk : (domOk || dowOk);
+      if (!dayOk) {
+        const target = fromZonedCron(z.y, z.mo, z.d + 1, 0, 0, fmt);
+        at = Math.max(at + 60000, Math.floor(target / 60000) * 60000);
+        continue;
+      }
+      if (!cron.hour.has(z.h)) {
+        const nextH = nextInSet(cron.hour, z.h + 1);
+        const target = nextH !== null ? fromZonedCron(z.y, z.mo, z.d, nextH, 0, fmt) : fromZonedCron(z.y, z.mo, z.d + 1, 0, 0, fmt);
+        at = Math.max(at + 60000, Math.floor(target / 60000) * 60000);
+        continue;
+      }
+      if (!cron.minute.has(z.mi)) {
+        const nextMi = nextInSet(cron.minute, z.mi + 1);
+        // Cap minute hops at 30 min so half-hour DST shifts and fall-back repeats are never skipped.
+        const step = nextMi !== null ? Math.min(nextMi - z.mi, 30) : Math.min(60 - z.mi, 30);
+        at += Math.max(1, step) * 60000;
+        continue;
+      }
+      return at;
     }
     return null;
   }
@@ -182,12 +247,12 @@ export function planSchedule({ text, at, cron, kind = 'remind' }, now = Date.now
   }
   const parsed = parseCron(cron);
   if (parsed.minute.size > 12 && parsed.hour.size > 1) throw new Error('重复频率过高（同一小时内最多 12 次），请降低频率');
-  const nextAt = nextCronTime(parsed, now);
+  const nextAt = nextCronTime(parsed, now, { timeZone });
   if (!nextAt) throw new Error('该 cron 在一年内不会触发');
   return { kind, text: body, cron: parsed.expr, nextAt };
 }
 
 /** Next fire time after a run at `firedAt`, or null for one-shot schedules. */
 export function advanceSchedule(schedule, firedAt) {
-  return schedule.cron ? nextCronTime(schedule.cron, firedAt) : null;
+  return schedule.cron ? nextCronTime(schedule.cron, firedAt, { timeZone: schedule.timeZone }) : null;
 }

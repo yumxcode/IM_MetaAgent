@@ -142,11 +142,11 @@ function stateDirectory() {
   const base = resolveStateDir();
   return path.join(base, fs.existsSync(path.join(base, 'weixin-bot')) ? 'weixin-bot' : 'openclaw-weixin');
 }
-function makeHuman(bot, adapter, stateDir, cfg) {
+function makeHuman(bot, adapter, stateDir, cfg, alerts = null) {
   return createHumanTasks({ bot, api: adapter.humanApi(), stateDir: path.join(stateDir, 'human'),
     routes: loadHumanRoutes(process.env.META_AGENT_HUMAN_ROUTES), allowFrom: cfg.allowFrom,
     defaultRecipient: loadHumanDefaultRecipient(process.env, bot.getDefaultAccount()),
-    pollMs: positive(process.env.META_AGENT_HUMAN_POLL_MS, 5000), log });
+    pollMs: positive(process.env.META_AGENT_HUMAN_POLL_MS, 5000), retentionDays: cfg.retentionDays, alerts, log });
 }
 export async function main(args = process.argv.slice(2)) {
   const cfg = loadConfig(), stateDir = stateDirectory(), adapter = new RuntimeAdapter();
@@ -199,7 +199,7 @@ async function runService({ cfg, stateDir, adapter, alerts }) {
   app = new PersonalAgent({ root: path.join(stateDir, 'personal-agent'), bot, cfg, adapter, log, alerts });
   for (const problem of cfg.workspaceRootProblems || []) log.warn(`IM_WORKSPACE_ROOTS 忽略：${problem}`);
   log.info(cfg.workspaceRoots.length ? `助理可访问的文件夹：${cfg.workspaceRoots.map(r => displayPath(r)).join('、')}` : '未设置 IM_WORKSPACE_ROOTS：工作任务只使用独立目录');
-  const talkHost = await startTalkHost(cfg, adapter, app);
+  const talkHost = await startTalkHost(cfg, adapter, app, alerts);
   new ConnectionMonitor({ alerts, offlineAfterMs: positive(process.env.IM_ALERT_OFFLINE_MINUTES, 10) * 60 * 1000 }).attach(bot);
   log.info(`告警通道：${alerts.describe()}`);
   const runtimeCli = resolveRuntimeCli();
@@ -208,22 +208,34 @@ async function runService({ cfg, stateDir, adapter, alerts }) {
   const deprecated = deprecatedLimitKeys();
   if (deprecated.length) log.warn(`${deprecated.join('、')} 已停用并被忽略：每个执行的轮数和单次预算请使用 META_AGENT_AUTO_MAX_TURNS / META_AGENT_AUTO_MAX_BUDGET_USD / META_AGENT_TALK_MAX_TURNS / META_AGENT_TALK_MAX_BUDGET_USD。`);
   if (!cfg.allowFrom.length) log.info(app.store.state.owner ? `仅主人可用：${app.store.state.owner.userId}` : '未设置 WEIXIN_ALLOW_FROM：首位私聊者将被绑定为主人');
-  let human;
+  let human, closing;
+  const shutdown = () => closing ??= (async () => {
+    app.beginStop?.();
+    await Promise.allSettled([
+      human?.close({ drainTimeoutMs: 2500 }),
+      talkHost?.close({ graceMs: 3000, killGraceMs: 1500 }),
+    ]);
+    await app.close({ drainTimeoutMs: 2500 });
+  })();
+  const forceCleanup = () => {
+    try { talkHost?.forceKill?.(); } catch { /* best effort */ }
+    try { app.store.close(); } catch { /* best effort */ }
+  };
   try {
     if (process.env.META_AGENT_HUMAN_ENABLED === 'true') {
-      human = makeHuman(app.humanBot(), adapter, stateDir, cfg); app.setHumanTasks(human); human.start();
+      human = makeHuman(app.humanBot(), adapter, stateDir, cfg, alerts); app.setHumanTasks(human); human.start();
     }
     bot.on('error', error => log.error('微信接入错误', { message: error.message }));
     bot.on('session-expired', () => log.warn('微信凭据已过期，待发送结果已保留；请重新登录。'));
-    const removeShutdown = installGracefulShutdown(bot, { close: async () => { await human?.close(); await talkHost?.close(); await app.close(); } });
+    const removeShutdown = installGracefulShutdown(bot, { close: shutdown, onTimeout: forceCleanup, timeoutMs: 10000 });
     console.log(`微信个人智能体已启动（${talkHost ? '常驻助手' : '单次运行助手'}）\n${COMMAND_HELP}`);
     app.start();
     try { await bot.start(); }
     finally { removeShutdown(); }
-  } finally { await human?.close(); await talkHost?.close(); await app.close(); }
+  } finally { await shutdown(); }
 }
 /** Start the resident assistant when the runtime supports `serve`; otherwise chat keeps using one-shot runs. */
-async function startTalkHost(cfg, adapter, app) {
+async function startTalkHost(cfg, adapter, app, alerts = null) {
   if (!cfg.talkServe) { log.info('IM_TALK_SERVE=false：聊天使用单次运行'); return null; }
   const launch = serveLaunch(cfg, adapter, app.root);
   if (!await probeServe(launch.bin, { env: launch.env })) {
@@ -232,7 +244,7 @@ async function startTalkHost(cfg, adapter, app) {
   }
   fs.mkdirSync(path.dirname(launch.hostTools), { recursive: true, mode: 0o700 });
   fs.writeFileSync(launch.hostTools, JSON.stringify(app.tools.specs, null, 1), { mode: 0o600 });
-  const host = new TalkHost({ bin: launch.bin, args: launch.args, env: launch.env, log, onToolCall: (name, input, meta) => app.tools.call(name, input, meta) });
+  const host = new TalkHost({ bin: launch.bin, args: launch.args, env: launch.env, log, alerts, onToolCall: (name, input, meta) => app.tools.call(name, input, meta) });
   app.setTalkHost(host);
   // Warm up in the background; the first chat turn waits for readiness if needed.
   host.start().catch(error => log.warn(`常驻助手暂未启动：${error.message}`));

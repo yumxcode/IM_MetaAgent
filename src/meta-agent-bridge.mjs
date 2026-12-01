@@ -85,8 +85,10 @@ export async function runMetaAgent(prompt, opts = {}) {
   try { args = buildMetaAgentArgs(prompt, opts); }
   catch (error) { return { ok: false, isError: true, subtype: 'invalid_input', text: '', errors: [error.message] }; }
   return new Promise(resolve => {
+    const startedAt = Date.now();
     let child, buffer = '', stderr = '', text = '', result, sessionId, timer, killTimer;
     let closed = false, timedOut = false, cancelled = false, parseError;
+    let eventCount = 0, lastEventAt = startedAt, lastToolName = null;
     const maxLine = opts.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const maxText = opts.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
     let skipping = false, droppedLines = 0, bufferBytes = 0;
@@ -95,7 +97,7 @@ export async function runMetaAgent(prompt, opts = {}) {
       timedOut ||= reason === 'timeout'; cancelled ||= reason === 'cancelled';
       const kill = signal => { try { if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal); else child.kill(signal); } catch (error) { if (error.code !== 'ESRCH') parseError ??= error; } };
       kill('SIGTERM');
-      killTimer ??= setTimeout(() => { if (!closed) kill('SIGKILL'); }, opts.killGraceMs ?? 3000);
+      killTimer ??= setTimeout(() => { if (!closed) kill('SIGKILL'); }, opts.killGraceMs ?? 10000);
     };
     const abort = () => stop('cancelled');
     const finish = patch => {
@@ -105,15 +107,26 @@ export async function runMetaAgent(prompt, opts = {}) {
       const ok = !!result && !result.isError && !timedOut && !cancelled && !parseError && (patch.exitCode === undefined || patch.exitCode === 0);
       const dropped = droppedLines ? [`跳过了 ${droppedLines} 条超过 ${maxLine} 字节的事件行`] : [];
       const errors = parseError ? [parseError.message] : result?.errors;
+      const elapsedMs = Date.now() - startedAt;
       resolve({ ok, isError: !ok, subtype, text: result?.result ?? text, sessionId: result?.sessionId ?? sessionId,
-        durationMs: result?.durationMs, numTurns: result?.numTurns, costUsd: result?.totalCostUsd,
+        ...(result?.parkRequest ? { parkRequest: {
+          kind: result.parkRequest.kind, afterMs: result.parkRequest.afterMs,
+          needsHuman: Boolean(result.parkRequest.checkpoint?.needsHuman),
+          waitingHumanTask: result.parkRequest.checkpoint?.waitCondition?.kind === 'human_task',
+        } } : {}),
+        durationMs: result?.durationMs ?? elapsedMs, numTurns: result?.numTurns, costUsd: result?.totalCostUsd,
+        ...(timedOut && opts.timeoutMs > 0 ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(!result && lastToolName ? { lastToolName } : {}),
+        ...(!result && eventCount > 0 ? { lastEventAt, eventCount } : {}),
         errors: dropped.length && !result ? [...(errors || []), ...dropped] : errors, stderr,
         ...(droppedLines ? { droppedLines } : {}), ...patch });
     };
     const line = raw => {
       if (closed || !raw.trim()) return;
       let event; try { event = JSON.parse(raw); } catch { return; }
+      eventCount++; lastEventAt = Date.now();
       if (event.sessionId) sessionId = event.sessionId;
+      if (event.type === 'tool_use' && typeof event.toolName === 'string' && event.toolName) lastToolName = event.toolName;
       try { opts.onEvent?.(event); } catch (error) { parseError = error; stop('event_error'); }
       if (event.type === 'text' && typeof event.text === 'string') { text += event.text; if (text.length > maxText * 2) text = text.slice(-maxText); try { opts.onText?.(event.text); } catch (error) { parseError = error; stop('event_error'); } }
       if (event.type === 'result') result = event;

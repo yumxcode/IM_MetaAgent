@@ -81,7 +81,11 @@ export class RuntimeAdapter {
     if (job.expectedWakeId && (task.status !== 'needs-decision' || task.wake?.wakeId !== job.expectedWakeId)) {
       // The same request may already have been delivered (IM restarted mid-delivery
       // and is replaying it): the runtime keeps a receipt per requestId.
-      if (await this.delivered(requestId('steer'), job.runtime)) return handoffResult(job, { from: 'needs-decision', steered: true, state: task.status === 'running' ? 'running' : 'delivered', fireAt: task.wake?.fireAt });
+      if (await this.delivered(requestId('steer'), job.runtime)) {
+        if (task.wake?.wakeId && task.wake.wakeId !== job.expectedWakeId)
+          return handoffResult(job, { from: 'needs-decision', steered: true, state: 'unknown', runError: 'WAKE_CHANGED' });
+        return handoffResult(job, { from: 'needs-decision', steered: true, state: task.status === 'running' ? 'running' : 'delivered', fireAt: task.wake?.fireAt });
+      }
       throw new Error('待决策请求已变化或过期，请重新查询后回复');
     }
     if (task.status === 'stale-claim') throw new Error('runtime 任务的执行权待核验（上一轮进程可能已退出），请稍后再试或通过 /tasks 查看。');
@@ -97,19 +101,28 @@ export class RuntimeAdapter {
     if (from === 'running') return handoffResult(job, { from, steered, state: 'running' });
     // The steer may have changed the wake (a decision wake is now due): look again.
     let now = view;
-    if (steered) { try { now = await this.inspectTask({ ...target, runtime }); } catch { /* keep the earlier view */ } }
+    if (steered) {
+      try { now = await this.inspectTask({ ...target, runtime }); }
+      catch { return handoffResult(job, { from, steered, state: 'unknown', runError: 'INSPECT_FAILED' }); }
+    }
     const run = now.actions?.run, fireAt = now.task.wake?.fireAt;
     // The instruction is already queued; the run request only brings the wake
     // forward. If it cannot run now, a decision wake is due anyway (whichever
     // scheduler / board admits work takes it) and a timer wake keeps its time.
-    const fallback = runError => handoffResult(job, { from, steered, state: (fireAt ?? Infinity) <= Date.now() + 1000 ? 'queued' : 'waiting', fireAt, runError });
+    const fallback = runError => handoffResult(job, { from, steered, state: !Number.isFinite(fireAt) ? 'unknown' : fireAt <= Date.now() + 1000 ? 'due' : 'waiting', fireAt, runError });
+    // A steer receipt is session-scoped. Never expedite a replacement decision wake.
+    if (job.expectedWakeId && [now.task.wake?.wakeId, run?.expectedWakeId].some(id => id && id !== job.expectedWakeId))
+      return handoffResult(job, { from, steered, state: 'unknown', runError: 'WAKE_CHANGED' });
     if (now.task.status === 'running') return handoffResult(job, { from, steered, state: 'running' });
     if (!run?.allowed || !run.expectedWakeId) return fallback(run?.reason ? String(run.reason) : undefined);
     try {
       const workerBudgetUsd = reserveWake?.(requestId('run')) ?? job.budgetTicket?.amount;
       const out = await this.call('task.run', { target, expectedWakeId: run.expectedWakeId, requestId: requestId('run') }, { runtime, approve: true, workerBudgetUsd });
-      return handoffResult(job, { from, steered, state: out?.state === 'running' || out?.state === 'handedOff' ? 'running' : 'queued' });
-    } catch (error) { return fallback(error.code || error.message); }
+      return handoffResult(job, { from, steered, state: ['running', 'handedOff', 'queued'].includes(out?.state) ? out.state : 'unknown' });
+    } catch (error) {
+      if (['CAPACITY_EXHAUSTED', 'IM_BUDGET_EXHAUSTED'].includes(error.code)) return fallback(error.code);
+      return handoffResult(job, { from, steered, state: 'unknown', runError: error.code || error.message });
+    }
   }
   async schedules(root) {
     const native = await this.native('auto');
@@ -130,7 +143,11 @@ export class RuntimeAdapter {
       const result = await runMetaAgent(job.prompt, { ...job.runtime, workspace: job.workspace,
       mode: job.mode, resumeSessionId: job.resumeSessionId, intent: job.intent, images: job.images || [],
       env: this.childEnv(job.runtime), signal, onEvent });
-      return { ...result, recoveryValidated: job.intent !== 'new' };
+      if (job.resumeSessionId && result.sessionId && result.sessionId !== job.resumeSessionId) {
+        return { ...result, ok: false, isError: true, subtype: 'resume_mismatch',
+          text: `原会话未恢复。runtime 返回了另一会话 ${result.sessionId}。` + (result.text ? `\n${result.text}` : '') };
+      }
+      return { ...result, recoveryValidated: job.intent !== 'new' && result.ok && result.sessionId === job.resumeSessionId };
     }
     if (job.kind === 'tasks') {
       let costUsd;
@@ -183,9 +200,14 @@ export function handoffResult(job, { from, steered, state, fireAt, runError }) {
   const when = Number.isFinite(fireAt) ? `（${clock(fireAt, job.timeZone)}）` : '';
   const what = job.expectedWakeId ? '决定已送达' : steered ? '补充已送达' : '';
   const lead = what ? `${what}，` : '';
-  const text = state === 'delivered' ? `${job.expectedWakeId ? '决定' : '补充'}此前已送达，任务由 runtime 继续处理。`
+  const text = runError === 'WAKE_CHANGED' ? '回复已进入会话队列，但待决策轮次已变化。请查看最新问题。'
+    : runError === 'INSPECT_FAILED' && job.expectedWakeId ? '回复已进入会话队列，当前待决策轮次仍需核验。'
+    : state === 'delivered' ? `${job.expectedWakeId ? '决定' : '补充'}此前已送达，任务由 runtime 继续处理。`
+    : state === 'handedOff' ? `${lead}调度器已接手，等待确认开始执行。`
+    : state === 'unknown' ? `${lead}当前执行状态待核验，请查看任务最新状态。`
     : state === 'running'
     ? (from === 'running' ? (what ? `${what}，任务正在运行，会在下一步读到。` : '任务正在 runtime 中运行。') : `${lead}runtime 已恢复执行（tasks 中显示为运行）。`)
+    : state === 'due' ? `${lead}已到唤醒时间，等待调度器处理。`
     : state === 'queued' ? `${lead}已排队，runtime 调度器（tasks --manage 或 auto-scheduler）有空位时${what ? '恢复执行' : '继续'}。`
     : what ? `${what}，任务下次唤醒${when}时读到。` : `任务由 runtime 管理，下次唤醒${when}时自动继续。`;
   return { ok: true, subtype: 'handed_off', sessionId: job.resumeSessionId,

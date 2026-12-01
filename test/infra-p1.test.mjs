@@ -201,6 +201,80 @@ test('channel cron first occurrence respects selected timezone before runtime ha
   assert.equal(nextCronTime('0 8 * * *',Date.parse('2026-11-01T00:00:00Z'),{timeZone:'America/New_York'}),Date.parse('2026-11-01T13:00:00Z'));
 });
 
+test('timezone cron handles yearly, leap-missing, half-hour offsets and DST transitions without blocking', () => {
+  const start = Date.now();
+  assert.equal(nextCronTime('0 9 29 2 *', Date.parse('2026-03-01T00:00:00Z'), { timeZone: 'Asia/Shanghai' }), null);
+  assert.equal(nextCronTime('0 9 1 1 *', Date.parse('2026-01-02T00:00:00Z'), { timeZone: 'Asia/Shanghai' }), Date.parse('2027-01-01T01:00:00Z'));
+  // America/New_York spring forward on 2026-03-08: 02:30 does not exist -> next day 02:30 EDT (06:30Z).
+  assert.equal(nextCronTime('30 2 * * *', Date.parse('2026-03-08T05:00:00Z'), { timeZone: 'America/New_York' }), Date.parse('2026-03-09T06:30:00Z'));
+  assert.equal(nextCronTime('0 3 * * *', Date.parse('2026-03-08T06:30:00Z'), { timeZone: 'America/New_York' }), Date.parse('2026-03-08T07:00:00Z'));
+  // America/New_York fall back on 2026-11-01: 01:00 happens at 05:00Z (EDT) and 06:00Z (EST).
+  assert.equal(nextCronTime('0 1 * * *', Date.parse('2026-11-01T04:30:00Z'), { timeZone: 'America/New_York' }), Date.parse('2026-11-01T05:00:00Z'));
+  assert.equal(nextCronTime('0 1 * * *', Date.parse('2026-11-01T05:00:00Z'), { timeZone: 'America/New_York' }), Date.parse('2026-11-01T06:00:00Z'));
+  // Asia/Kolkata (+05:30).
+  assert.equal(nextCronTime('15 9 * * *', Date.parse('2026-10-28T03:00:00Z'), { timeZone: 'Asia/Kolkata' }), Date.parse('2026-10-28T03:45:00Z'));
+  assert.ok(Date.now() - start < 200, 'jump-stepping cron must stay fast');
+});
+
+test('AlertNotifier persists undelivered alerts across restarts and ConnectionMonitor reminds hourly during outages', async t => {
+  const root = temp(t), stateFile = path.join(root, 'alerts-persist.json'), delivered = [];
+  let fail = true, time = 10_000;
+  const fetchFn = async (_url, init) => {
+    const body = JSON.parse(init.body).text;
+    if (fail) throw new Error('network down');
+    delivered.push(body);
+    return new Response('ok');
+  };
+  const channels = [{ name: 'wh', type: 'webhook', url: 'https://example.invalid/hook', headers: {} }];
+  const first = new AlertNotifier({ stateFile, fetchFn, channels, now: () => time });
+  assert.equal(first.send('断网告警', { key: 'offline', minIntervalMs: 60 * 60 * 1000 }), true);
+  await first.flush();
+  assert.equal(first.queue.length, 1);
+  first.close();
+
+  // Process restarts after network comes back: persisted alert still delivers even though key is in dedupe window.
+  fail = false; time += 2 * 60 * 1000;
+  const second = new AlertNotifier({ stateFile, fetchFn, channels, now: () => time });
+  t.after(() => second.close());
+  assert.equal(second.queue.length, 1);
+  await second.flush();
+  assert.equal(second.queue.length, 0);
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0], /断网告警/);
+
+  const sent = [];
+  const monitor = new ConnectionMonitor({ alerts: { send(text) { sent.push(text); return true; }, reset() {} }, offlineAfterMs: 10 * 60 * 1000, offlineRemindMs: 60 * 60 * 1000, now: () => time });
+  monitor.onError(new Error('DNS')); time += 15 * 60 * 1000; monitor.onError(new Error('DNS'));
+  assert.equal(sent.length, 1);
+  time += 30 * 60 * 1000; monitor.onError(new Error('DNS'));
+  assert.equal(sent.length, 1, 'does not spam within remind interval');
+  time += 35 * 60 * 1000; monitor.onError(new Error('DNS'));
+  assert.equal(sent.length, 2, 're-alerts after prolonged outage');
+  monitor.onRecovered({ downMs: 80 * 60 * 1000 });
+  assert.equal(sent.length, 3);
+});
+
+test('installGracefulShutdown invokes onTimeout when cleanup hangs and still runs close if bot.stop rejects', async () => {
+  const { installGracefulShutdown } = await import('../src/process-guard.mjs');
+  let forced = 0, exitCode = null, closed = 0;
+  const remove = installGracefulShutdown(
+    { stop: () => Promise.reject(new Error('stop failed')) },
+    {
+      close: () => new Promise(() => { closed++; }),
+      onTimeout: () => { forced++; },
+      timeoutMs: 40,
+      exit: code => { exitCode = code; },
+    },
+  );
+  try {
+    process.emit('SIGTERM');
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(closed, 1);
+    assert.equal(forced, 1);
+    assert.equal(exitCode, 0);
+  } finally { remove(); }
+});
+
 test('worker checks cancellation between durable heartbeats', async t => {
   const dir = temp(t);
   const { atomicWrite, readState } = await import('../src/durable-store.mjs');

@@ -15,8 +15,10 @@ export function runBoundedCommand(command, args, {
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   env = process.env,
+  signal,
 } = {}) {
   return new Promise((resolveResult, reject) => {
+    if (signal?.aborted) { reject(Object.assign(new Error('meta-agent tasks aborted'), { name: 'AbortError' })); return; }
     let child;
     try {
       child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'], shell: false });
@@ -28,16 +30,20 @@ export function runBoundedCommand(command, args, {
     const err = [];
     let bytes = 0;
     let settled = false;
+    const onAbort = () => stop('meta-agent tasks aborted', 'AbortError');
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (error) reject(error);
       else resolveResult(result);
     };
-    const stop = message => {
-      child.kill('SIGKILL');
-      finish(new Error(message));
+    const stop = (message, name) => {
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      const error = new Error(message);
+      if (name) error.name = name;
+      finish(error);
     };
     const append = (chunks, chunk) => {
       if (settled) return;
@@ -48,6 +54,7 @@ export function runBoundedCommand(command, args, {
       }
       chunks.push(chunk);
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => stop(`meta-agent tasks timed out after ${timeoutMs} ms`), timeoutMs);
     child.stdout.on('data', chunk => append(out, chunk));
     child.stderr.on('data', chunk => append(err, chunk));

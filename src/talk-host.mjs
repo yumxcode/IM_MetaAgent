@@ -32,25 +32,45 @@ export function probeServe(bin, { env = process.env, timeoutMs = 15000, spawnImp
 
 export class TalkHost {
   constructor({ bin, args = [], env = process.env, onToolCall, log = console, spawnImpl = nodeSpawn,
-    readyTimeoutMs = 90000, pingIntervalMs = 30000, pingTimeoutMs = 15000, maxRestarts = 5, restartWindowMs = 10 * 60 * 1000, now = Date.now } = {}) {
-    Object.assign(this, { bin, args, env, onToolCall, log, spawnImpl, readyTimeoutMs, pingIntervalMs, pingTimeoutMs, maxRestarts, restartWindowMs, now });
-    this.child = null; this.ready = false; this.starting = null; this.closing = false; this.disabled = false;
+    readyTimeoutMs = 90000, pingIntervalMs = 30000, pingTimeoutMs = 15000, maxRestarts = 5, restartWindowMs = 10 * 60 * 1000,
+    recoveryCooldownMs = 15 * 60 * 1000, restartBaseDelayMs = 1000, sleepJumpThresholdMs = 5000, alerts = null, now = Date.now } = {}) {
+    Object.assign(this, { bin, args, env, onToolCall, log, spawnImpl, readyTimeoutMs, pingIntervalMs, pingTimeoutMs, maxRestarts, restartWindowMs, recoveryCooldownMs, restartBaseDelayMs, sleepJumpThresholdMs, alerts, now });
+    this.child = null; this.ready = false; this.starting = null; this.closing = false; this.disabled = false; this.fatal = false;
+    this.started = false; this.disabledUntil = 0; this.disabledAlerted = false;
     this.pending = new Map(); this.toolCalls = new Map(); this.restarts = []; this.info = null;
-    this.lastPong = 0; this.pingSeq = 0; this.timer = null; this.stderrTail = '';
+    this.lastPong = 0; this.pingSeq = 0; this.timer = null; this.pingTimer = null; this.pendingPing = null;
+    this.restartTimer = null; this.closePromise = null; this.stderrTail = '';
   }
-  /** Usable now or after a restart. False once the restart budget is spent or the host is closed. */
-  get available() { return !this.disabled && !this.closing; }
+  /** Usable now or after a restart/cooldown. False once fatally failed, in cooldown, or closed. */
+  get available() {
+    if (this.closing || this.fatal) return false;
+    if (this.disabled) {
+      if (this.disabledUntil && this.now() >= this.disabledUntil) {
+        this.disabled = false;
+        this.disabledUntil = 0;
+        this.restarts = [];
+        this.log.info?.('常驻助手熔断冷却期结束，准备恢复常驻模式');
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
   start() {
+    this.started = true;
     this.timer ??= setInterval(() => this.healthCheck(), this.pingIntervalMs);
     this.timer.unref?.();
     return this.ensure();
   }
   ensure() {
     if (!this.available) return Promise.reject(new Error('常驻助手进程不可用'));
+    this.clearRestart();
     if (this.child && this.ready) return Promise.resolve(this.info);
     this.starting ??= this.spawnProcess().finally(() => { this.starting = null; });
     return this.starting;
   }
+  clearPing() { clearTimeout(this.pingTimer); this.pingTimer = null; this.pendingPing = null; }
+  clearRestart() { clearTimeout(this.restartTimer); this.restartTimer = null; }
   spawnProcess() {
     return new Promise((resolve, reject) => {
       let child, settled = false;
@@ -61,22 +81,27 @@ export class TalkHost {
       }, this.readyTimeoutMs);
       try { child = this.spawnImpl(this.bin, ['serve', ...this.args], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] }); }
       catch (error) { this.noteExit(error.message); settle(reject, error); return; }
-      this.child = child; this.ready = false; this.lastPong = this.now();
+      this.child = child; this.ready = false; this.lastPong = this.now(); this.clearPing();
       child.stdin.on('error', () => { /* exit handler reports */ });
       child.stderr?.on('data', data => { this.stderrTail = (this.stderrTail + data).slice(-4000); });
       readline.createInterface({ input: child.stdout }).on('line', line => {
         let message; try { message = JSON.parse(line); } catch { this.log.warn?.(`常驻助手输出了非协议内容：${line.slice(0, 200)}`); return; }
         if (message.type === 'ready') {
           this.ready = true; this.info = message; this.lastPong = this.now();
+          if (this.disabledAlerted) {
+            this.disabledAlerted = false;
+            this.alerts?.reset?.('talk-host:disabled');
+            this.alerts?.send?.('常驻助手已自动恢复运行。');
+          }
           this.log.info?.(`常驻助手已就绪：meta-agent ${message.version}（protocol ${message.protocol}，pid ${message.pid}）`);
           settle(resolve, message); return;
         }
-        if (message.type === 'fatal') { this.log.error?.(`常驻助手启动失败：${message.error?.message || ''}`); this.disabled = true; settle(reject, new Error(message.error?.message || 'fatal')); return; }
+        if (message.type === 'fatal') { this.log.error?.(`常驻助手启动失败：${message.error?.message || ''}`); this.fatal = true; this.disabled = true; settle(reject, new Error(message.error?.message || 'fatal')); return; }
         this.handle(message);
       });
       child.once('error', error => { this.log.warn?.(`常驻助手进程错误：${error.message}`); });
       child.once('exit', (code, signal) => {
-        if (this.child === child) { this.child = null; this.ready = false; }
+        if (this.child === child) { this.child = null; this.ready = false; this.clearPing(); }
         const reason = `退出码 ${code ?? signal}`;
         this.failPending('serve_crashed', `常驻助手进程已退出（${reason}）`);
         if (!this.closing) this.noteExit(`${reason}${this.stderrTail ? `；stderr：${this.stderrTail.slice(-500)}` : ''}`);
@@ -90,8 +115,30 @@ export class TalkHost {
     this.restarts.push(now);
     if (this.restarts.length > this.maxRestarts) {
       this.disabled = true;
-      this.log.error?.(`常驻助手 ${Math.round(this.restartWindowMs / 60000)} 分钟内异常退出 ${this.restarts.length} 次，已停用并改用单次运行：${reason}`);
-    } else this.log.warn?.(`常驻助手异常退出，将在下一条消息时重启：${reason}`);
+      this.disabledUntil = this.recoveryCooldownMs > 0 ? now + this.recoveryCooldownMs : 0;
+      this.clearRestart();
+      const cooldownMin = this.recoveryCooldownMs > 0 ? Math.max(1, Math.round(this.recoveryCooldownMs / 60000)) : 0;
+      this.log.error?.(`常驻助手 ${Math.round(this.restartWindowMs / 60000)} 分钟内异常退出 ${this.restarts.length} 次，已停用并改用单次运行${cooldownMin ? `（${cooldownMin} 分钟后自动重试恢复）` : ''}：${reason}`);
+      this.disabledAlerted = true;
+      this.alerts?.send?.(`常驻助手频繁异常退出，已临时降级为单次运行${cooldownMin ? `（${cooldownMin} 分钟后自动重试恢复）` : ''}：${reason.slice(0, 300)}`, { key: 'talk-host:disabled', minIntervalMs: 60 * 60 * 1000 });
+      return;
+    }
+    if (this.started && !this.closing && !this.fatal) {
+      const delay = Math.min(30000, this.restartBaseDelayMs * 2 ** Math.max(0, this.restarts.length - 1));
+      this.log.warn?.(`常驻助手异常退出，将在 ${Math.max(1, Math.round(delay / 1000))} 秒后自动重启：${reason}`);
+      this.scheduleRestart(delay);
+    } else {
+      this.log.warn?.(`常驻助手异常退出，将在下一条消息时重启：${reason}`);
+    }
+  }
+  scheduleRestart(delay) {
+    if (this.closing || this.disabled || this.fatal || this.restartTimer) return;
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (this.closing || this.disabled || this.fatal || this.child || this.starting) return;
+      this.ensure().catch(error => this.log.warn?.(`常驻助手自动重启失败：${error.message}`));
+    }, delay);
+    this.restartTimer.unref?.();
   }
   send(message) {
     if (!this.child?.stdin?.writable) throw new Error('常驻助手进程未运行');
@@ -100,6 +147,12 @@ export class TalkHost {
   handle(message) {
     const pending = message.id ? this.pending.get(message.id) : undefined;
     switch (message.type) {
+      case 'session_closed':
+        if (pending?.sessionId && pending.sessionId === message.sessionId) {
+          this.pending.delete(message.id);
+          pending.resolve({ ok: true });
+        }
+        return;
       case 'accepted': if (pending) pending.acceptedAt = this.now(); return;
       case 'event':
         if (pending) {
@@ -112,7 +165,7 @@ export class TalkHost {
       case 'turn_end':
         if (pending) { this.pending.delete(message.id); pending.resolve({ ...message, timing: this.timing(pending) }); }
         return;
-      case 'pong': this.lastPong = this.now(); return;
+      case 'pong': this.lastPong = this.now(); this.clearPing(); return;
       case 'error':
         if (pending) { this.pending.delete(message.id); pending.resolve({ id: message.id, ok: false, subtype: 'error', error: message.error, timing: this.timing(pending) }); }
         else this.log.warn?.(`常驻助手报告错误：${message.error?.message || JSON.stringify(message)}`);
@@ -140,10 +193,25 @@ export class TalkHost {
    * Run one turn. Always resolves (never rejects) with a turn_end-shaped
    * object, so callers can settle their durable record either way.
    */
-  async turn(request, { onEvent } = {}) {
+  async turn(request, { onEvent, freshCostCounter = false } = {}) {
     const sentAt = this.now();
     try { await this.ensure(); }
     catch (error) { return { id: request.id, ok: false, subtype: 'serve_unavailable', error: { code: 'SERVE_UNAVAILABLE', message: error.message }, timing: { totalMs: this.now() - sentAt } }; }
+    // simple_auto starts its cost counter at zero on load. The serve protocol
+    // doesn't identify cache evictions; reopen the persisted session on metered turns.
+    if (freshCostCounter && request.sessionId) {
+      const id = `close-${request.id}`;
+      const closed = await new Promise(resolve => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          resolve({ ok: false });
+        }, this.pingTimeoutMs);
+        this.pending.set(id, { sessionId: request.sessionId, sentAt, resolve: value => { clearTimeout(timer); resolve(value); } });
+        try { this.send({ type: 'close_session', id, sessionId: request.sessionId }); }
+        catch { this.pending.delete(id); clearTimeout(timer); resolve({ ok: false }); }
+      });
+      if (!closed.ok) return { id: request.id, ok: false, subtype: 'serve_unavailable', error: { message: '无法确认会话费用计数器已重置' } };
+    }
     return new Promise(resolve => {
       this.pending.set(request.id, { resolve, onEvent, sentAt });
       try { this.send({ type: 'turn', stream: Boolean(onEvent), ...request }); }
@@ -160,30 +228,74 @@ export class TalkHost {
     for (const controller of this.toolCalls.values()) controller.abort();
     this.toolCalls.clear();
   }
-  healthCheck() {
+  sendPing({ probeAfterJump = false } = {}) {
     if (!this.child || !this.ready || this.closing) return;
-    if (this.now() - this.lastPong > this.pingIntervalMs + this.pingTimeoutMs) {
-      this.log.warn?.('常驻助手无响应，正在重启');
-      try { this.child.kill('SIGKILL'); } catch { /* gone */ }
+    this.clearPing();
+    const id = `ping-${++this.pingSeq}`, sentAt = this.now(), child = this.child;
+    this.pendingPing = { id, sentAt, probeAfterJump };
+    this.pingTimer = setTimeout(() => this.onPingTimeout(child, id, sentAt, probeAfterJump), this.pingTimeoutMs);
+    this.pingTimer.unref?.();
+    try { this.send({ type: 'ping', id }); } catch { this.clearPing(); }
+  }
+  onPingTimeout(child, id, sentAt, probeAfterJump) {
+    if (this.closing || this.child !== child || this.pendingPing?.id !== id) return;
+    this.pingTimer = null;
+    this.pendingPing = null;
+    const elapsed = this.now() - sentAt;
+    // Wall-clock jumped well past the timeout (e.g. OS sleep/wake or NTP step):
+    // send one fresh probe on live clocks instead of killing a healthy process.
+    if (!probeAfterJump && elapsed > this.pingTimeoutMs + this.sleepJumpThresholdMs) {
+      this.log.info?.(`检测到系统休眠或时钟跳变（间隔 ${Math.round(elapsed / 1000)}s），重新探测常驻助手`);
+      this.sendPing({ probeAfterJump: true });
       return;
     }
-    try { this.send({ type: 'ping', id: `ping-${++this.pingSeq}` }); } catch { /* exit handler restarts */ }
+    this.log.warn?.('常驻助手无响应，正在终止并重启');
+    try { child.kill('SIGKILL'); } catch { /* gone */ }
   }
-  async close({ graceMs = 8000 } = {}) {
+  healthCheck() {
+    if (this.closing || this.fatal) return;
+    if (!this.child) {
+      if (!this.starting && !this.restartTimer && this.started && this.available) {
+        this.ensure().catch(error => this.log.warn?.(`常驻助手恢复启动失败：${error.message}`));
+      }
+      return;
+    }
+    if (!this.ready || this.pendingPing) return;
+    this.sendPing();
+  }
+  forceKill() {
     this.closing = true;
     clearInterval(this.timer); this.timer = null;
+    this.clearPing(); this.clearRestart();
     const child = this.child;
-    if (!child) return;
-    const exited = new Promise(resolve => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once('exit', () => resolve()); });
-    try { this.send({ type: 'shutdown' }); } catch { /* already closing */ }
-    let timer;
-    const timedOut = await Promise.race([exited.then(() => false), new Promise(r => { timer = setTimeout(() => r(true), graceMs); })]);
-    clearTimeout(timer);
-    if (timedOut) {
-      try { child.kill('SIGTERM'); } catch { /* gone */ }
-      await Promise.race([exited, new Promise(r => setTimeout(r, 2000))]);
-      try { child.kill('SIGKILL'); } catch { /* gone */ }
-    }
+    if (child) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
     this.failPending('cancelled', 'IM 正在停止');
+  }
+  close({ graceMs = 3000, killGraceMs = 1500 } = {}) {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    clearInterval(this.timer); this.timer = null;
+    this.clearPing(); this.clearRestart();
+    this.closePromise = (async () => {
+      const child = this.child;
+      if (!child) { this.failPending('cancelled', 'IM 正在停止'); return; }
+      const exited = new Promise(resolve => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once('exit', () => resolve()); });
+      try { this.send({ type: 'shutdown' }); } catch { /* already closing */ }
+      let timer;
+      const timedOut = await Promise.race([exited.then(() => false), new Promise(r => { timer = setTimeout(() => r(true), graceMs); })]);
+      clearTimeout(timer);
+      if (timedOut) {
+        try { child.kill('SIGTERM'); } catch { /* gone */ }
+        let killTimer;
+        const stillAlive = await Promise.race([exited.then(() => false), new Promise(r => { killTimer = setTimeout(() => r(true), killGraceMs); })]);
+        clearTimeout(killTimer);
+        if (stillAlive) {
+          try { child.kill('SIGKILL'); } catch { /* gone */ }
+          await Promise.race([exited, new Promise(r => setTimeout(r, 500))]);
+        }
+      }
+      this.failPending('cancelled', 'IM 正在停止');
+    })();
+    return this.closePromise;
   }
 }

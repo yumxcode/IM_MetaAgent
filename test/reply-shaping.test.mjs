@@ -88,6 +88,17 @@ test('the runtime finishing while the IM execution is still in flight leaves the
   f.source.views = [{ workspace: f.root, sessionId: 's-A5', status: 'finished' }];
   await f.app.syncTasks();
   assert.deepEqual(f.outbox(), []);
+  // A stale/pre-park terminal runtime report must not overwrite runtimeState while IM is still executing.
+  assert.equal(f.app.store.state.tasks.A5.runtimeState.status, 'running');
+});
+
+test('taskSummary masks a stale terminal runtimeState while an IM execution is active', async t => {
+  const f = syncFixture(t, []);
+  f.add('A18', { status: 'running', runtimeState: { status: 'finished', changedAt: Date.now() - 1000 } });
+  f.source.views = [{ workspace: f.root, sessionId: 's-A18', status: 'finished' }];
+  await f.app.syncTasks();
+  const summary = f.app.taskSummary(f.owner, 'A18');
+  assert.match(summary, /A18 · 运行中 · IM：running · runtime：同步中/);
 });
 
 test('a task the runtime resumed and finished on its own gets one short 【状态】', async t => {
@@ -131,6 +142,9 @@ test('end to end: an auto run sends one 【结果】 and the later runtime "fini
 test('a parked run reads as "挂起，约 N 后继续" instead of the raw park line', () => {
   const parked = { ok: true, subtype: 'parked', text: 'Auto session parked for 3000000ms: P3 v6 启动；50 分钟后验证修复是否生效。' };
   assert.equal(resultHead(parked, { id: 'A5', goal: 'X1 SMP 训练：实现 1 m/s' }), '⏸️ A5 已挂起 · X1 SMP 训练（约 50 分钟后自动继续）');
+  for (const [parkRequest, label] of [[{ kind: 'message_park' }, '等待协作消息'], [{ needsHuman: true }, '等待你的决定'], [{ waitingHumanTask: true }, '等待人工工单回执']]) {
+    assert.ok(resultHead({ ...parked, parkRequest }, { id: 'A5' }).endsWith(`（${label}）`));
+  }
   assert.equal(resultBody(parked), 'P3 v6 启动；50 分钟后验证修复是否生效。');
   assert.equal(resultHead({ ok: true, subtype: 'parked', text: 'Auto session parked for 7200000ms: x' }, { id: 'A5', title: 'X1' }), '⏸️ A5 已挂起 · X1（约 2 小时后自动继续）');
   assert.equal(resultHead({ ok: true, subtype: 'success' }, { id: 'A1', goal: '写周报' }), '✅ A1 本轮完成 · 写周报');

@@ -103,6 +103,39 @@ export function chunks(text, max = CHUNK_MAX) {
   return parts.length > 1 ? parts.map((part, i) => `${part}\n（${i + 1}/${parts.length}）`) : parts;
 }
 const DAY = 24 * 60 * 60 * 1000;
+/** Preview a long goal in a confirmation card without cutting mid-URL or silently dropping the tail. */
+export function previewGoal(goal, max = 600) {
+  const text = String(goal || '');
+  if (text.length <= max) return text;
+  const window = text.slice(0, max), floor = Math.floor(max * 0.6);
+  let cut = -1;
+  for (const find of [w => w.lastIndexOf('\n\n'), w => w.lastIndexOf('\n'),
+    w => Math.max(...['。', '！', '？', '；'].map(p => w.lastIndexOf(p))), w => w.lastIndexOf(' ')]) {
+    const i = find(window);
+    if (i >= floor) { cut = i; break; }
+  }
+  const head = (cut > 0 ? window.slice(0, cut) : window).replace(/\s+$/u, '');
+  return `${head}…\n（完整目标共 ${text.length} 字，其余已省略，确认后完整传给任务）`;
+}
+/** Diagnostic summary when an execution was killed by IM's timeout without a final result text. */
+function timeoutSummary(result, task, completedAt) {
+  const parts = [`执行结果：${describeRunSubtype('timeout')}`];
+  const meta = [];
+  if (Number.isFinite(result.durationMs) && result.durationMs > 0) meta.push(`已运行 ${spanText(result.durationMs)}`);
+  if (Number.isFinite(result.timeoutMs) && result.timeoutMs > 0) meta.push(`配置时限 ${spanText(result.timeoutMs)}`);
+  if (meta.length) parts.push(meta.join('，'));
+  if (result.lastToolName) {
+    const silentMs = Number.isFinite(result.lastEventAt) ? Math.max(0, (completedAt || Date.now()) - result.lastEventAt) : 0;
+    parts.push(`终止前最后工具：${result.lastToolName}${silentMs >= 60000 ? `（此前已静默 ${spanText(silentMs)}）` : ''}`);
+  }
+  if (task?.id) {
+    const sessionId = result.sessionId || task.sessionId;
+    parts.push(sessionId
+      ? `会话已保留，可发送“/auto --continue ${task.id}”或让助理继续；详情：/tasks inspect ${task.id}`
+      : `详情：/tasks inspect ${task.id}`);
+  }
+  return parts.join('\n');
+}
 /** First non-empty line of a task goal, short enough for a notice header. */
 export const goalTitle = (goal, max = 80) => clip(String(goal || '').split('\n').map(l => l.trim()).find(Boolean) || '', max);
 /**
@@ -118,7 +151,9 @@ export function statusNotice(task, status, view = {}) {
   return lines.join('\n');
 }
 /** "📨 A5 决定已送达 · 名称" plus what happens next (the hand-off text minus its own "决定已送达，"). */
-function deliveredNotice(task, label, text) {
+function deliveredNotice(task, label, text, handoff) {
+  if (label === '决定' && ['WAKE_CHANGED', 'INSPECT_FAILED'].includes(handoff?.runError))
+    return noticeHead(ICONS.warn, task?.id, '决定待核验', taskName(task)) + '\n' + text;
   const body = String(text || '').replace(new RegExp(`^${label}(?:此前)?已送达[，,]?\\s*`), '');
   return `${noticeHead(ICONS.delivered, task?.id || '', `${label}已送达`, taskName(task))}${body ? `\n${body}` : ''}`;
 }
@@ -131,7 +166,11 @@ export function resultHead(result, task = {}) {
   task ??= {};
   const name = taskName(task);
   if (result?.subtype === 'parked') {
-    const ms = Number(PARK_TEXT.exec(result.text || '')?.[1]);
+    const park = result.parkRequest;
+    const wait = park?.waitingHumanTask ? '等待人工工单回执' : park?.needsHuman ? '等待你的决定'
+      : park?.kind === 'message_park' ? '等待协作消息' : undefined;
+    if (wait) return noticeHead(ICONS.parked, task.id, '已挂起', name) + `（${wait}）`;
+    const ms = park?.afterMs ?? Number(PARK_TEXT.exec(result.text || '')?.[1]);
     return noticeHead(ICONS.parked, task.id, '已挂起', name) + `（${ms > 0 ? `约 ${spanText(ms)}后` : '到时'}自动继续）`;
   }
   return result?.ok ? noticeHead(ICONS.done, task.id, '本轮完成', name) : noticeHead(ICONS.warn, task.id, '本轮未完成', name);
@@ -207,7 +246,7 @@ export class PersonalAgent {
     this.scheduleSeen = new Map(); this.scheduleSubmitted = new Map(); this.workerCheckedAt = 0;
     this.catalog = new WorkspaceCatalog(this.cfg.workspaceRoots, { depth: this.cfg.workspaceScanDepth || 2 });
     this.tools = createAssistantTools(this);
-    this.costHost = randomUUID(); this.talkHost = null; this.talkTurns = new Map(); this.turnNotes = new Map(); this.typing = new Map();
+    this.talkHost = null; this.talkTurns = new Map(); this.turnNotes = new Map(); this.typing = new Map();
     this.runtimeCall = runtimeCall || ((capability, input) => this.callRuntime(capability, input));
     this.deniedSeen = new Set();
     this.launcher = launcher || (directory => {
@@ -295,9 +334,20 @@ export class PersonalAgent {
   }
   setHumanTasks(service) { this.human = service; }
   humanBot() {
-    return { getDefaultAccount: () => this.bot.getDefaultAccount(),
-      sendText: options => this.bot.sendText(options),
-      reply: async (msg, text) => { this.reply(msg, text, 'human'); return { queued: true }; } };
+    return {
+      outboxBacked: true,
+      getDefaultAccount: () => this.bot?.getDefaultAccount?.(),
+      sendText: async ({ accountId, to, text, unsolicited = false, fallbackAlert = false, key, ref }) => {
+        const msg = { accountId, fromUserId: to };
+        const outKey = key || `human-send:${digest(`${accountId}:${to}:${text}:${this.now()}`)}`;
+        this.store.update(state => {
+          this.addReply(state, msg, text, outKey, { unsolicited, fallbackAlert, ref, notice: unsolicited });
+        });
+        this.kickSend?.();
+        return { messageId: digest(`${identityOf(msg)}:${outKey}:0`), queued: true };
+      },
+      reply: async (msg, text) => { this.reply(msg, text, 'human'); this.kickSend?.(); return { queued: true }; },
+    };
   }
   /**
    * Queue a text reply. `ref` ({ kind, refId }) records which task/reminder/
@@ -813,7 +863,7 @@ export class PersonalAgent {
       .then(out => this.stopped || this.store.update(state => {
         const proposal = state.proposals[pid], item = state.inbox[proposal.confirmItemId];
         Object.assign(proposal, { status: 'confirmed', closedAt: this.now() });
-        if (out) { this.addReply(state, item.msg, deliveredNotice(state.tasks[proposal.taskId], label, out.text), `${pid}:delivered`, { ref: { kind: 'task', refId: proposal.taskId } }); return; }
+        if (out) { this.addReply(state, item.msg, deliveredNotice(state.tasks[proposal.taskId], label, out.text, out.handoff), `${pid}:delivered`, { ref: { kind: 'task', refId: proposal.taskId } }); return; }
         // The runtime will not resume this task (finished, failed, orphaned): IM resumes the session itself.
         const task = this.ownedTask(state, proposal.owner, proposal.taskId);
         if (proposal.deliverKind === 'decide') this.submitDecision(state, item, task, proposal.text, proposal.expectedWakeId);
@@ -841,7 +891,10 @@ export class PersonalAgent {
     const found = this.findTask(owner, id);
     if (!found) throw new Error(`任务 ${id} 不存在或不属于你`);
     const task = found.task;
-    return [`${task.id} · ${taskState(task).label}${found.archived ? '（已归档，只能查看）' : ''} · IM：${task.status} · runtime：${task.runtimeState?.status || '尚未核验'}${task.completedAt ? ` · 结束于 ${formatLocal(task.completedAt, this.now())}` : ''}`, `目标：${task.goal}`, `模式：${task.mode}`, `目录：${this.display(task.workspace)}`,
+    const runtimeLabel = ACTIVE.has(task.status) && TERMINAL.has(task.runtimeState?.status)
+      ? '同步中'
+      : (task.runtimeState?.status || '尚未核验');
+    return [`${task.id} · ${taskState(task).label}${found.archived ? '（已归档，只能查看）' : ''} · IM：${task.status} · runtime：${runtimeLabel}${task.completedAt ? ` · 结束于 ${formatLocal(task.completedAt, this.now())}` : ''}`, `目标：${task.goal}`, `模式：${task.mode}`, `目录：${this.display(task.workspace)}`,
       task.decision && !task.decision.answeredAt && `待决策：${task.decision.question || '等待决定'}`,
       task.result && `最近结果（${task.result.subtype ? describeRunSubtype(task.result.subtype) : (task.result.ok ? 'ok' : 'failed')}）：${String(task.result.text || task.result.errors?.join('\n') || '').slice(0, 1500)}`].filter(Boolean).join('\n');
   }
@@ -879,8 +932,9 @@ export class PersonalAgent {
       proposal = state.proposals[id] = { id, owner: ctx.owner, origin: ctx.origin, goal, mode, target, alternatives, labels, ...(title ? { title } : {}),
         reason: String(input.reason || '').trim().slice(0, 200), createdAt: this.now(), expiresAt: this.now() + this.cfg.proposalTtlMs, status: 'pending', executionId: ctx.executionId };
       const text = [noticeHead(ICONS.confirm, id, '待确认', `启动新任务${title ? `「${title}」` : ''}`),
-        `目标：${goal.slice(0, 600)}`, `目录：${labels[0]}`, `模式：${modeLabel(mode)}`,
-        proposal.reason && `理由：${proposal.reason}`, alternatives.length && `其他候选：\n${alternatives.map((_, i) => `${i + 2}. ${labels[i + 1]}`).join('\n')}`,
+        `目标：${previewGoal(goal, 600)}`, `目录：${labels[0]}`, `模式：${modeLabel(mode)}`,
+        proposal.reason ? `理由：${proposal.reason}` : null,
+        alternatives.length ? `其他候选：\n${alternatives.map((_, i) => `${i + 2}. ${labels[i + 1]}`).join('\n')}` : null,
         '', `↩️ 回复“确认”开始${alternatives.length ? '，回复编号改选目录' : ''}${this.human ? `，“改用 ${mode === 'sapiens' ? 'auto' : 'sapiens'}”换模式开始` : ''}，“取消”放弃；要改目录或目标直接说`].filter(line => line !== false && line !== null && line !== undefined).join('\n');
       this.holdCard(state, ctx, proposal, text);
     });
@@ -1560,7 +1614,7 @@ export class PersonalAgent {
         const inbox = state.inbox[item.id];
         if (!out) { inbox.status = 'queued'; inbox.route = { ...inbox.route, viaIm: true }; return; }
         inbox.status = 'done';
-        this.addReply(state, item.msg, deliveredNotice(state.tasks[taskId], '决定', out.text), `${item.id}:decision`, { ref: { kind: 'task', refId: taskId } });
+        this.addReply(state, item.msg, deliveredNotice(state.tasks[taskId], '决定', out.text, out.handoff), `${item.id}:decision`, { ref: { kind: 'task', refId: taskId } });
       }))
       .catch(error => this.stopped || this.store.update(state => {
         state.inbox[item.id].status = 'done';
@@ -1595,9 +1649,9 @@ export class PersonalAgent {
     this.store.update(state => {
       const e = state.executions[execution.id];
       if (e.status !== 'running') return;
-      const conversation = e.conversationKey && state.conversations[e.conversationKey];
+      const conversation = state.conversations[e.conversationKey];
       const previous = e.kind === 'auto' ? state.tasks[e.taskId]?.result
-        : (e.transport === 'serve' && result.warmCostCounter && conversation?.costHost === this.costHost ? conversation : null);
+        : (e.transport === 'serve' && result.warmCostCounter ? conversation : null);
       let cost = result.costUsd;
       if (Number.isFinite(cost) && result.sessionId && previous?.sessionId === result.sessionId && Number.isFinite(previous.costUsd) && previous.costUsd <= cost) cost -= previous.costUsd;
       if (e.kind === 'auto' && ['parked', 'handed_off'].includes(result.subtype)) cost = undefined;
@@ -1632,8 +1686,8 @@ export class PersonalAgent {
         // here: the runtime's turn is still to come and syncTasks reports its end.
         if (handedOff) task.handoff = { kind: e.expectedWakeId ? 'decide' : e.intent, at: e.completedAt, ...result.handoff };
         else task.resultNotifiedAt = e.completedAt;
-        if (result.sessionId) task.sessionId = result.sessionId;
-        if (result.recoveryValidated) for (const priorId of [...this.index.unknownExec]) {
+        if (result.sessionId && (!e.resumeSessionId || e.resumeSessionId === result.sessionId)) task.sessionId = result.sessionId;
+        if (result.recoveryValidated && result.ok && e.resumeSessionId && result.sessionId === e.resumeSessionId) for (const priorId of [...this.index.unknownExec]) {
           const prior = state.executions[priorId];
           if (prior?.taskId === e.taskId) prior.status = 'recovered';
         }
@@ -1643,8 +1697,8 @@ export class PersonalAgent {
         const conversation = state.conversations[e.conversationKey];
         if (conversation?.id === e.conversationId) {
           conversation.sessionId = result.sessionId;
-          if (Number.isFinite(result.costUsd)) { conversation.costUsd = result.costUsd; conversation.costHost = this.costHost; }
-          else delete conversation.costUsd;
+          conversation.resetMeter = e.transport === 'serve' && !result.warmCostCounter;
+          conversation.costUsd = result.costUsd;
         }
       }
       const item = state.inbox[e.inboxId];
@@ -1665,7 +1719,7 @@ export class PersonalAgent {
         // made in a chat turn (its reply already carries the hand-over).
         if (item.route?.action !== 'tool') {
           const label = e.expectedWakeId ? '决定' : e.intent === 'steer' ? '补充' : '继续';
-          const text = label === '继续' ? `${noticeHead(ICONS.start, e.taskId, '继续', taskName(state.tasks[e.taskId]))}\n${result.text}` : deliveredNotice(state.tasks[e.taskId], label, result.text);
+          const text = label === '继续' ? `${noticeHead(ICONS.start, e.taskId, '继续', taskName(state.tasks[e.taskId]))}\n${result.text}` : deliveredNotice(state.tasks[e.taskId], label, result.text, result.handoff);
           this.addReply(state, item.msg, text, `${e.id}:result`, { ref: { kind: 'task', refId: e.taskId } });
         }
         slimExecution(e);
@@ -1686,7 +1740,9 @@ export class PersonalAgent {
       if (files.send.length) extra.push(`📎 交付文件 ${files.send.length} 个，随后发送：${files.send.map(f => f.name).join('、')}`);
       if (files.skipped.length) extra.push(`未通过微信发送的文件（数量或大小超限）：\n${files.skipped.slice(0, 10).join('\n')}`);
       const refId = e.taskId || e.scheduleId;
-      this.addReply(state, item.msg, prefix + (resultBody(result) || result.errors?.join('\n') || `执行结果：${describeRunSubtype(result.subtype)}`) +
+      const body = resultBody(result) || result.errors?.join('\n')
+        || (result.subtype === 'timeout' ? timeoutSummary(result, e.taskId ? state.tasks[e.taskId] : null, e.completedAt) : `执行结果：${describeRunSubtype(result.subtype)}`);
+      this.addReply(state, item.msg, prefix + body +
         (!result.ok && result.text ? `\n状态：${describeRunSubtype(result.subtype)}` : '') + (extra.length ? `\n\n${extra.join('\n')}` : ''), `${e.id}:result`,
         refId ? { ref: { kind: e.taskId ? 'task_result' : 'schedule', refId }, notice: true } : {});
       files.send.forEach((file, index) => this.addFile(state, item.msg, file, `${e.id}:file:${index}`));
@@ -1720,7 +1776,8 @@ export class PersonalAgent {
         if (result.requestId !== e.id) throw new Error('执行回执与请求不匹配');
         this.settle(e, result); continue;
       }
-      const session = readState(path.join(dir, 'session.json'), null);
+      const reported = readState(path.join(dir, 'session.json'), null);
+      const session = e.resumeSessionId ? { sessionId: e.resumeSessionId } : reported;
       if (session?.sessionId && e.taskId && state.tasks[e.taskId].sessionId !== session.sessionId) {
         this.store.update(next => { next.tasks[e.taskId].sessionId = session.sessionId; });
         this.human?.rememberOrigin(e.workspace, session.sessionId, state.inbox[e.inboxId].msg);
@@ -1823,7 +1880,7 @@ export class PersonalAgent {
       fs.mkdirSync(e.workspace, { recursive: true, mode: 0o700 });
       const res = await this.talkHost.turn({ id, workspace: e.workspace, ...(sessionId ? { sessionId } : {}),
         prompt: `[当前时间：${formatNowIn(e.timeZone, this.now())}]\n${e.prompt}`, images: e.images || [],
-        ...(e.runtime?.timeoutMs ? { timeoutMs: e.runtime.timeoutMs } : {}) });
+        ...(e.runtime?.timeoutMs ? { timeoutMs: e.runtime.timeoutMs } : {}) }, { freshCostCounter: Boolean(e.budgetTicket && conversation?.resetMeter) });
       result = { ok: res.ok === true, text: res.text || '', subtype: res.subtype || 'error', ...(res.sessionId ? { sessionId: res.sessionId } : {}),
         ...(Number.isFinite(res.costUsd) ? { costUsd: res.costUsd, warmCostCounter: res.resumed === false } : {}), ...(res.error ? { errors: [res.error.message] } : {}), ...(res.timing ? { timing: res.timing } : {}) };
       if (!result.text && res.error) result.text = `助理没有完成这条消息：${res.error.message}`;
@@ -1844,12 +1901,27 @@ export class PersonalAgent {
   }
   async sendEntry(entry, token) {
     if (entry.kind !== 'file') return this.bot.sendText({ accountId: entry.accountId, to: entry.to, text: entry.text, verbatim: entry.verbatim,
-      contextToken: token, clientId: `im:${entry.id.slice(0, 48)}`, timeoutMs: 3000 });
+      contextToken: token, clientId: `im:${entry.id.slice(0, 48)}`, timeoutMs: this.cfg.sendTextTimeoutMs ?? 15000 });
     const method = { image: 'sendImageFile', video: 'sendVideoFile' }[entry.mediaKind] || 'sendFileAttachment';
     if (typeof this.bot[method] !== 'function') throw Object.assign(new Error('当前微信接入不支持发送文件'), { permanent: true });
     if (!fs.existsSync(entry.filePath)) throw Object.assign(new Error('交付文件已不存在'), { permanent: true });
     if (entry.sha256 && createHash('sha256').update(fs.readFileSync(entry.filePath)).digest('hex') !== entry.sha256) throw Object.assign(new Error('交付文件内容发生变化，已停止发送'), { permanent: true });
     return this.bot[method]({ accountId: entry.accountId, to: entry.to, filePath: entry.filePath, contextToken: token, clientId: `im:${entry.id.slice(0, 48)}`, timeoutMs: 120000 });
+  }
+  /** Mark one outbox entry permanently failed and notify once (never recursing on failure notices). */
+  failOutboxEntry(id, errorMessage) {
+    this.store.update(state => {
+      const item = state.outbox[id];
+      if (!item || item.status !== 'pending') return;
+      item.status = 'failed'; item.error = errorMessage;
+      if (!item.failureNotice) {
+        const msg = { accountId: item.accountId, fromUserId: item.to, groupId: JSON.parse(item.owner)[2] };
+        if (msg.groupId === 'private') delete msg.groupId;
+        const key = `delivery-failed:${id}`;
+        this.addReply(state, msg, `有一条${item.kind === 'file' ? '文件' : '消息'}未能送达。${item.ref?.refId ? '相关事项：' + item.ref.refId : ''}`, key);
+        state.outbox[digest(`${item.owner}:${key}:0`)].failureNotice = true;
+      }
+    });
   }
   /** Reminders that WeChat could not deliver for 10 minutes also go to the alert channel. */
   escalateUndelivered() {
@@ -1867,9 +1939,16 @@ export class PersonalAgent {
    */
   async flushOutbox() {
     const blocked = new Set(); let attempts = 0;
+    const maxAgeMs = this.cfg.outboxMaxAgeMs ?? (14 * DAY);
+    const maxNonConnectionAttempts = this.cfg.outboxMaxErrorAttempts ?? 12;
     for (const id of [...this.index.pendingOutbox]) {
       const entry = this.store.state.outbox[id];
       if (entry?.status !== 'pending' || blocked.has(entry.owner)) continue;
+      if (maxAgeMs > 0 && entry.createdAt && this.now() - entry.createdAt > maxAgeMs && !(entry.unsolicited && this.notificationDeferred(entry.owner))) {
+        this.store.update(state => { const item = state.outbox[id]; if (item?.status === 'pending') { item.status = 'failed'; item.error = '超过最大重试期限，已放弃发送'; } });
+        this.log.warn?.(`发件超过最大保留期限，已转死信：${id}`);
+        continue;
+      }
       if (entry.unsolicited && this.notificationDeferred(entry.owner)) continue;
       if (entry.retryAt > this.now()) { if (!entry.retryIndependently) blocked.add(entry.owner); continue; }
       const contact = this.store.state.contacts[entry.owner];
@@ -1881,23 +1960,22 @@ export class PersonalAgent {
         this.store.update(state => { const item = state.outbox[id]; item.status = 'sent'; item.sentAt = this.now(); slimSent(item); }, { lazy: true });
       } catch (error) {
         if (error.permanent || [400, 413, 415, 422].includes(error.status) || (error.code === 'MEDIA_CLIENT_ERROR' && [404, 410].includes(error.status))) {
-          this.store.update(state => {
-            const item = state.outbox[id];
-            item.status = 'failed'; item.error = error.message;
-            if (!item.failureNotice) {
-              const msg = { accountId: item.accountId, fromUserId: item.to, groupId: JSON.parse(item.owner)[2] };
-              if (msg.groupId === 'private') delete msg.groupId;
-              const key = `delivery-failed:${id}`;
-              this.addReply(state, msg, `有一条${item.kind === 'file' ? '文件' : '消息'}未能送达。${item.ref?.refId ? '相关事项：' + item.ref.refId : ''}`, key);
-              state.outbox[digest(`${item.owner}:${key}:0`)].failureNotice = true;
-            }
-          });
+          this.failOutboxEntry(id, error.message);
           this.log.warn?.(`微信拒收单条消息：${id}（${error.status || error.code || '本地文件错误'}）`);
           continue;
         }
         const connectionFailure = error.isSessionExpired || error.isStaleToken || error.code === 'SESSION_PAUSED'
           || ['WeixinNetworkError', 'WeixinTimeoutError', 'AbortError'].includes(error.name)
           || [401, 403, 408, 429].includes(error.status) || error.status >= 500;
+        const nextAttempts = entry.attempts + 1;
+        if (!connectionFailure && maxNonConnectionAttempts > 0 && nextAttempts >= maxNonConnectionAttempts) {
+          this.failOutboxEntry(id, `重试 ${nextAttempts} 次仍失败：${error.message}`);
+          if (entry.fallbackAlert && !entry.alertedAt) {
+            this.alerts?.send?.(`微信消息重试 ${nextAttempts} 次均被拒绝，已放弃发送（${error.message}）：\n${entry.text || entry.fileName || ''}`);
+          }
+          this.log.warn?.(`单条消息连续业务错误达到上限，已转死信：${id}（${error.message}）`);
+          continue;
+        }
         const independent = entry.attempts >= 2 && !connectionFailure;
         if (!independent) blocked.add(entry.owner);
         this.store.update(state => { const item = state.outbox[id]; item.attempts++; item.error = error.message;
@@ -2161,7 +2239,11 @@ export class PersonalAgent {
             if (current.decision && !current.decision.answeredAt) delete current.decision;
             if (current.status === 'needs-decision') current.status = 'handed_off';
           }
-          if (statusEnabled && previous !== status) {
+          // While IM's own execution is in flight, ignore terminal runtime reports
+          // (e.g. an older runtime seeing a pre-park checkpoint with no wake, or a
+          // prior turn's finished state before the new turn's lease is visible).
+          const ignoreTerminal = ACTIVE.has(current.status) && TERMINAL.has(status);
+          if (statusEnabled && !ignoreTerminal && previous !== status) {
             current.runtimeState = { status, changedAt: at };
             if (!TERMINAL.has(status)) current.runtimeActiveAt = at;
             // Only an ending the user has not heard about gets a notice: not while an IM
@@ -2174,7 +2256,7 @@ export class PersonalAgent {
             }
           }
           // The runtime confirmed the same state after IM last touched the task: note when, so taskState() trusts it.
-          if (statusEnabled && previous === status && (current.runtimeState?.changedAt || 0) < (current.lastActivityAt || 0)) current.runtimeState = { ...current.runtimeState, status, changedAt: at };
+          if (statusEnabled && !ignoreTerminal && previous === status && (current.runtimeState?.changedAt || 0) < (current.lastActivityAt || 0)) current.runtimeState = { ...current.runtimeState, status, changedAt: at };
           syncCompletedAt(current, at);
           if (!questions.has(current.id) || ACTIVE.has(current.status)) continue;
           const wakeId = view.wake?.wakeId || 'unknown', question = questions.get(current.id);
@@ -2337,11 +2419,29 @@ export class PersonalAgent {
     this.timer = setInterval(tick, 1000); this.sendTimer = setInterval(send, 1000);
     void tick(); void send();
   }
-  async close() {
-    this.stopped = true; clearInterval(this.timer); clearInterval(this.sendTimer); this.kickSend = null;
+  beginStop() {
+    this.stopped = true;
+    clearInterval(this.timer); this.timer = null;
+    clearInterval(this.sendTimer); this.sendTimer = null;
+    this.kickSend = null;
     for (const id of [...this.typing.keys()]) this.stopTyping(id);
-    // Detached runtime supervisors intentionally survive this channel shutdown.
-    while (this.ticking || this.sending || this.processing.size || this.mediaDownloads.size || this.syncingTasks || this.syncingSchedules) await new Promise(resolve => setTimeout(resolve, 25));
-    this.store.close();
+  }
+  close({ drainTimeoutMs = 3000 } = {}) {
+    if (this.closePromise) return this.closePromise;
+    this.beginStop();
+    this.closePromise = (async () => {
+      // Detached runtime supervisors intentionally survive this channel shutdown.
+      const deadline = Date.now() + Math.max(0, drainTimeoutMs);
+      const busy = () => this.ticking || this.sending || this.processing.size || this.mediaDownloads.size || this.syncingTasks || this.syncingSchedules;
+      while (busy() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+      if (busy()) {
+        this.log.warn?.('关闭等待超时，直接落盘退出', {
+          ticking: this.ticking, sending: this.sending, processing: this.processing.size,
+          mediaDownloads: this.mediaDownloads.size, syncingTasks: this.syncingTasks, syncingSchedules: this.syncingSchedules,
+        });
+      }
+      this.store.close();
+    })();
+    return this.closePromise;
   }
 }

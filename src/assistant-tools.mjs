@@ -124,7 +124,7 @@ export function createAssistantTools(agent) {
       const id = ticket ? String(ticket).trim() : '';
       if (id && !/^(?:H\d+|ht-[0-9a-f]{16})$/i.test(id)) return fail('工单编号格式应为 H1');
       await agent.human.handleInMode({ ...ctx.msg, messageId: `${ctx.key}:human` }, id ? `${id} 填写` : 'help');
-      return ok(id ? `已把 ${id} 的填写入口发给用户；之后用户的消息会直接作为字段值，直到提交或“退出填写”。` : '已把待办工单列表发给用户。');
+      return ok(id ? `已把 ${id} 的填写表单直接发给用户（含全部字段、选项和回复方式），之后用户的消息会直接作为字段值。不要复述字段、选项或填写规则；无需再补充说明，最多一句很短的确认。` : '已把待办工单列表发给用户，不要再复述列表。');
     },
     async ops_query({ question }, ctx) {
       const settings = agent.adapter.settings('tasks');

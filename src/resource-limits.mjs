@@ -2,7 +2,8 @@
 // A missing/unknown receipt keeps its whole reservation charged to the admission day.
 export const DEFAULT_QUEUE_LIMIT = 100;
 export const DEFAULT_DAILY_BUDGET = 30;
-export const DEFAULT_AUTO_TIMEOUT = 2 * 60 * 60 * 1000;
+// Auto runs are managed by the runtime and timer park; IM does not impose a wall-clock cutoff by default.
+export const DEFAULT_AUTO_TIMEOUT = 0;
 const dayOf = now => new Date(now).toISOString().slice(0, 10);
 
 const localTasks = /^(?:im|我的工作|list|列表|budget|额度|提醒|定时|reminders?|schedules?|inspect\s+A\d+|cancel\s+[AR]\d+|取消\s+R\d+|resend\s+A\d+|project(?:\s.*)?)$/i;

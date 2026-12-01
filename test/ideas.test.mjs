@@ -5,6 +5,10 @@ import { applyIdeaCommand, ideaCommand } from '../src/ideas.mjs';
 test('empty and malformed commands give instructions and ordinary discussion stays in chat', () => {
   for (const text of ['记个想法：', '/idea delete', '/idea delete I1 I2']) assert.equal(ideaCommand(text).op, 'help');
   for (const text of ['我有个想法，聊一下', '帮我评价这个 idea', '/ideal', '记录想法很重要']) assert.equal(ideaCommand(text), null);
+  const body = '当Mate agent数据reviewer之后，可以加一个搜索优化机制，让agent去数据里面找改进的点。';
+  for (const comma of ['，', ',']) {
+    assert.deepEqual(ideaCommand(`帮我记一个想法${comma}${body}`), { op: 'add', body });
+  }
   assert.deepEqual(ideaCommand('记录一个 idea：下班走另一条路'), { op: 'add', body: '下班走另一条路' });
 });
 

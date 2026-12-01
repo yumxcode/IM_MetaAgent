@@ -237,7 +237,9 @@ export class DurableStore {
     if (this.verify) this.shadow = JSON.parse(text);
   }
   close() {
+    if (this.closed) return;
     this.closing = true;
+    this.closed = true;
     try {
       if (this.fd !== undefined) { this.flush(); this.snapshot(); }
     } finally {

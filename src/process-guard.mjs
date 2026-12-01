@@ -41,15 +41,22 @@ export function installProcessGuards() {
 }
 
 /** Notify iLink and release task admission before a service stop. */
-export function installGracefulShutdown(bot, { close, timeoutMs = 8000 } = {}) {
+export function installGracefulShutdown(bot, { close, onTimeout, timeoutMs = 8000, exit = code => process.exit(code) } = {}) {
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const timeout = setTimeout(() => process.exit(0), timeoutMs);
-    try { await Promise.all([bot.stop(), close?.()]); }
-    catch (err) { log.warn("shutdown cleanup failed", { err: err.name }); }
-    finally { clearTimeout(timeout); process.exit(0); }
+    let exited = false;
+    const finish = () => { if (!exited) { exited = true; exit(0); } };
+    const timeout = setTimeout(() => {
+      log.warn("shutdown timed out; forcing cleanup", { timeoutMs });
+      try { onTimeout?.(); } catch (err) { log.warn("forced shutdown cleanup failed", { err: err?.message || String(err) }); }
+      finish();
+    }, timeoutMs);
+    try {
+      const results = await Promise.allSettled([bot.stop(), close?.()]);
+      for (const r of results) if (r.status === "rejected") log.warn("shutdown cleanup failed", { err: r.reason?.name || String(r.reason) });
+    } finally { clearTimeout(timeout); finish(); }
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);

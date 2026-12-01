@@ -29,9 +29,9 @@ function folders(t) {
 
 class FakeHost {
   constructor() { this.available = true; this.turns = []; this.next = null; }
-  turn(request) {
+  turn(request, options) {
     if (this.next) { const answer = this.next; this.next = null; return Promise.resolve({ id: request.id, ...answer }); }
-    return new Promise(resolve => this.turns.push({ request, resolve }));
+    return new Promise(resolve => this.turns.push({ request, options, resolve }));
   }
 }
 
@@ -461,9 +461,11 @@ const readline = require('node:readline');
 if (process.argv.includes('--help')) { console.log('Usage: meta-agent serve [options]'); process.exit(0); }
 const out = m => process.stdout.write(JSON.stringify(m) + '\\n');
 out({ type: 'ready', protocol: 1, version: '0.14.0', pid: process.pid });
+let cost = 0;
 const waiting = new Map();
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
+  if (m.type === 'close_session') { cost = 0; out({ type: 'session_closed', sessionId: m.sessionId, id: m.id }); }
   if (m.type === 'ping') out({ type: 'pong', id: m.id });
   if (m.type === 'shutdown') { out({ type: 'bye' }); process.exit(0); }
   if (m.type === 'tool_result') { const id = waiting.get(m.callId); out({ type: 'turn_end', id, ok: true, subtype: 'success', sessionId: 's', text: 'tool said ' + m.content }); }
@@ -471,7 +473,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     out({ type: 'accepted', id: m.id, position: 0 });
     if (m.prompt === 'crash') process.exit(3);
     if (m.prompt === 'tool') { waiting.set('c1', m.id); out({ type: 'tool_call', id: m.id, callId: 'c1', name: 'workspace_list', input: { path: '~' } }); return; }
-    out({ type: 'turn_end', id: m.id, ok: true, subtype: 'success', sessionId: 's', text: 'echo ' + m.prompt });
+    out({ type: 'turn_end', id: m.id, ok: true, subtype: 'success', sessionId: 's', costUsd: ++cost, text: 'echo ' + m.prompt });
   }
 });`;
 
@@ -491,6 +493,8 @@ test('TalkHost runs turns, answers tool calls, and restarts a crashed process', 
   await host.start();
   const echo = await host.turn({ id: 't1', workspace: '/tmp', prompt: 'hi' });
   assert.equal(echo.ok, true); assert.equal(echo.text, 'echo hi'); assert.ok(echo.timing.totalMs >= 0);
+  const metered = await host.turn({ id: 'metered', sessionId: 's', workspace: '/tmp', prompt: 'again' }, { freshCostCounter: true });
+  assert.equal(metered.costUsd, 1);
   const tool = await host.turn({ id: 't2', workspace: '/tmp', prompt: 'tool' });
   assert.equal(tool.text, 'tool said ok-folders'); assert.deepEqual(tools, [{ name: 'workspace_list', input: { path: '~' }, turnId: 't2' }]);
   const crashed = await host.turn({ id: 't3', workspace: '/tmp', prompt: 'crash' });
@@ -583,4 +587,96 @@ test('with human tickets off, proposals are auto and sapiens cannot be chosen', 
   assert.match(f.texts().at(-1), /人工工单未开启.*回复“确认”按 auto 开始/);
   f.app.accept(f.msg('确认')); await f.app.tick();
   assert.equal(f.app.store.state.tasks.A1.mode, 'auto');
+});
+
+
+test('metered chat charges warm deltas and reopens restored counters before reuse', async t => {
+  const f = fixture(t, { cfg: { dailyBudgetUsd: 30 } });
+  const turns = [[false, 0.1, false], [false, 0.3, false], [true, 0.4, false], [true, 0.5, true]];
+  for (const [resumed, costUsd, fresh] of turns) {
+    const turn = await f.say('继续聊');
+    assert.equal(turn.options.freshCostCounter, fresh);
+    await f.answer(turn, { resumed, costUsd });
+  }
+  assert.ok(Math.abs(f.app.store.state.dailySpend.used - 1.2) < 1e-8);
+});
+
+test('TalkHost survives wall-clock sleep jumps without killing a healthy child, and auto-restarts / recovers after cooldown', async t => {
+  let time = 1_700_000_000_000;
+  const alerts = [];
+  const spawnImpl = serveScript(t);
+  const host = new TalkHost({ bin: 'meta-agent', spawnImpl, log: { info() {}, warn() {}, error() {} },
+    pingIntervalMs: 60000, pingTimeoutMs: 60, maxRestarts: 1, recoveryCooldownMs: 60000, restartBaseDelayMs: 20,
+    now: () => time, alerts: { send(text, opts) { alerts.push({ text, opts }); return true; }, reset() {} },
+    onToolCall: async () => ({ content: '' }) });
+  t.after(() => host.close());
+  const ready = await host.start();
+  const pidBeforeSleep = ready.pid;
+  // Simulate 2-hour machine sleep while idle, then healthCheck runs on wake.
+  time += 2 * 60 * 60 * 1000;
+  host.healthCheck();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(host.child?.pid, pidBeforeSleep, 'healthy child must not be killed after wall-clock sleep jump');
+
+  // Crash once: proactive background restart brings a new child up before any new turn.
+  const crashed = await host.turn({ id: 'crash-1', workspace: '/tmp', prompt: 'crash' });
+  assert.equal(crashed.subtype, 'serve_crashed');
+  for (let i = 0; i < 40 && !host.ready; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(host.ready, true, 'proactive restart warmed a fresh serve process');
+  assert.notEqual(host.info.pid, pidBeforeSleep);
+
+  // Crash again to trip circuit breaker (maxRestarts: 1), then recover after cooldown.
+  await host.turn({ id: 'crash-2', workspace: '/tmp', prompt: 'crash' });
+  assert.equal(host.available, false);
+  assert.ok(alerts.some(a => /临时降级/.test(a.text)));
+  time += 61000;
+  assert.equal(host.available, true, 'cooldown restores availability');
+  const recovered = await host.turn({ id: 'ok-after', workspace: '/tmp', prompt: 'back' });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.text, 'echo back');
+  assert.ok(alerts.some(a => /自动恢复/.test(a.text)));
+});
+
+test('TalkHost kills an unresponsive child on ping timeout and bounds close() when shutdown is ignored', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-serve-hang-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'hang.cjs');
+  fs.writeFileSync(file, `
+    process.on('SIGTERM', () => {});
+    process.stdout.write(JSON.stringify({ type: 'ready', protocol: 1, version: '0.14.0', pid: process.pid }) + '\\n');
+    setInterval(() => {}, 10000);
+  `);
+  const spawnImpl = (bin, argv, opts) => spawn(process.execPath, [file, ...argv], opts);
+  const host = new TalkHost({ bin: 'meta-agent', spawnImpl, log: { info() {}, warn() {}, error() {} },
+    pingIntervalMs: 60000, pingTimeoutMs: 60, maxRestarts: 5, restartBaseDelayMs: 60000, onToolCall: async () => ({ content: '' }) });
+  t.after(() => host.close({ graceMs: 30, killGraceMs: 30 }));
+  await host.start();
+  const child = host.child;
+  // Unresponsive child ignores ping -> SIGKILLed after pingTimeoutMs.
+  host.healthCheck();
+  await new Promise(resolve => child.once('exit', resolve));
+  assert.equal(child.signalCode, 'SIGKILL');
+  // Fresh hung child that ignores shutdown + SIGTERM must still be killed within bounded close().
+  await host.ensure();
+  const hung = host.child;
+  const started = Date.now();
+  await host.close({ graceMs: 40, killGraceMs: 40 });
+  assert.ok(Date.now() - started < 1500);
+  assert.ok(hung.exitCode !== null || hung.signalCode !== null);
+});
+
+test('proposal card omits stray 0 when alternatives are empty and breaks long goals cleanly without slicing URLs', async t => {
+  const dirs = folders(t), f = fixture(t, { roots: [dirs.roots] });
+  const workspace = path.join(dirs.roots, 'wechat-bot');
+  const url = 'https://github.com/Lee-Weather/UMR/tree/main/umr_data';
+  const longGoal = `${'这是一段很长的任务背景描述，用于验证确认卡片在超过六百字时的换行截断行为。\n'.repeat(16)}资源地址：${url}\n后续步骤：继续完成训练与验收。`;
+  const turn = await f.say('帮我做个长任务');
+  await f.tool(turn, 'task_propose', { goal: longGoal, workspace, reason: '已有资产' });
+  await f.answer(turn);
+  const card = f.texts().find(text => text.startsWith('📝 P1 待确认 · 启动新任务'));
+  assert.doesNotMatch(card, /\n0\n/, 'empty alternatives must not render a stray 0 line');
+  assert.doesNotMatch(card, /Lee-Weat(?!her)/, 'must not slice mid-URL');
+  assert.match(card, /完整目标共 \d+ 字，其余已省略/);
+  f.app.accept(f.msg('确认')); await f.app.tick();
+  assert.equal(f.app.store.state.tasks.A1.goal, longGoal, 'confirmed task still receives the full goal');
 });

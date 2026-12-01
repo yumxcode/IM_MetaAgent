@@ -220,7 +220,7 @@ test('a refused recovery keeps later work in the same project fenced', async t =
   assert.equal(f.launches.length, 2); assert.equal(f.app.store.state.tasks.A2.status, 'queued');
   f.send('auto', '--continue A1'); await f.app.tick();
   assert.equal(f.launches.length, 3);
-  f.finish(2, { recoveryValidated: true }); await f.app.tick();
+  f.finish(2, { recoveryValidated: true, sessionId: 'recoverable' }); await f.app.tick();
   assert.equal(f.launches.length, 4); assert.equal(f.app.store.state.tasks.A2.status, 'running');
 });
 
@@ -393,7 +393,7 @@ test('idea notebook survives restart and /new, deduplicates inbound messages and
     return f.sent.at(-1).text;
   };
   const body = '给散步路线加个收藏夹\n**留住当时的想法**';
-  const original = f.msg(`记个想法：${body}`);
+  const original = f.msg(`帮我记一个想法，${body}`);
   f.app.accept(original); await f.restart(); f.app.accept(original);
   await f.app.tick(); await f.app.flushOutbox();
   assert.equal(Object.keys(f.app.store.state.ideas).length, 1);

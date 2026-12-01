@@ -438,3 +438,116 @@ test('idle polls preserve the state file and back off until there is an open tic
   f.events.push({ taskId: ID });
   assert.equal(await service.tick(), true);
 });
+
+test('stalled background poll does not block interactive /human commands', async t => {
+  const f = fixture(t), entered = deferred(), release = deferred();
+  const service = f.make({ api: async (name, input) => {
+    if (name === 'human_task.events') { entered.resolve(); await release.promise; }
+    return f.api(name, input);
+  } });
+  t.after(() => service.close());
+  await service.handle(f.msg('/human'));
+  const ticking = service.tick();
+  try {
+    await entered.promise;
+    assert.equal(await beforeNextTurn(service.handle(f.msg('/human H1 填写'))), true);
+    assert.match(f.replies.at(-1).text, /填写 H1/);
+  } finally { release.resolve(); await ticking; }
+});
+
+test('human-tasks prune removes old finished records while keeping open tickets and active drafts', async t => {
+  const f = fixture(t);
+  const service = f.make({ retentionDays: 7 });
+  t.after(() => service.close());
+  await service.handle(f.msg('hello'));
+  service.rememberOrigin(f.task.workspace, 'old-session', f.msg(''));
+  await service.tick();
+  await service.handle(f.msg('/human H1 接单'));
+  f.task.status = 'cancelled';
+  f.events.push({ taskId: ID });
+  await service.tick();
+
+  // Advance past retention window and add a fresh open ticket.
+  f.advance(8 * 24 * 60 * 60 * 1000);
+  const freshId = 'ht-2222222222222222';
+  f.task.taskId = freshId; f.task.status = 'pending'; f.task.deliveries = [];
+  f.events.push({ taskId: freshId });
+  await service.tick();
+  const persisted = JSON.parse(fs.readFileSync(path.join(f.directory, 'human-tasks.json'), 'utf8'));
+  assert.equal(persisted.tasks[ID], undefined, 'old finished task pruned');
+  assert.ok(persisted.tasks[freshId], 'new open task kept');
+  assert.equal(Object.keys(persisted.replies).length, 0, 'old replies pruned');
+  assert.equal(persisted.origins[JSON.stringify([f.task.workspace, 'old-session'])], undefined, 'stale origin pruned');
+});
+
+test('createHumanTaskApi uses in-process runtime capability caller when exported', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'im-human-inproc-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'cli.mjs');
+  fs.writeFileSync(bin, '#!/usr/bin/env node\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@meta-agent/runtime', version: '0.16.0' }));
+  const calls = [];
+  const api = createHumanTaskApi({
+    env: { META_AGENT_RUNTIME_DIR: dir, META_AGENT_BIN: bin },
+    nativeLoader: async () => ({
+      callHumanTaskCapability: async (name, input, opts) => {
+        calls.push({ name, input, approve: opts.approve });
+        return { ok: true, data: { tasks: [] } };
+      },
+    }),
+  });
+  const res = await api('human_task.list', { open: true });
+  assert.deepEqual(res.data, { tasks: [] });
+  assert.deepEqual(calls, [{ name: 'human_task.list', input: { open: true }, approve: false }]);
+});
+
+test('a multi-field form can be filled in one message and confirmed in one word', async t => {
+  const requiredOutputs = [
+    { name: 'choice', type: 'enum', required: true, description: '三选一', options: ['accept_baseline', 'new_route', 'accept_partial'] },
+    { name: 'detail', type: 'text', required: true, description: '说明边界' },
+  ];
+  for (const [answer, expected] of [
+    ['new_route\n必须保证稳定走、跑、舞蹈\n速度可放松', '必须保证稳定走、跑、舞蹈\n速度可放松'],
+    ['B 必须稳定，速度可放松', '必须稳定，速度可放松'],
+    ['2；必须稳定', '必须稳定'],
+    ['detail: 必须稳定\nchoice=new_route', '必须稳定'],
+    ['detail: 必须稳定', null],
+    ['choice: new_route\ndetail: 必须稳定\n第二行', '必须稳定\n第二行'],
+  ]) {
+    const f = fixture(t, { requiredOutputs }), service = f.make();
+    await service.handle(f.msg('/human')); await service.handle(f.msg('/human H1 填写'));
+    const form = f.replies.at(-1).text;
+    assert.match(form, /1\. choice：三选一\n   选项：A\. accept_baseline \/ B\. new_route/);
+    assert.match(form, /2\. detail：说明边界/); assert.match(form, /退出填写/);
+    await service.handle(f.msg(answer));
+    if (!expected) { assert.match(f.replies.at(-1).text, /请按顺序填写：先填 choice/); continue; }
+    assert.match(f.replies.at(-1).text, /^回执摘要 H1：choice=new_route；detail=/);
+    assert.doesNotMatch(f.replies.at(-1).text, /退出填写/);
+    await service.handle(f.msg('好'));
+    const call = f.calls.find(c => c.name === 'human_task.complete');
+    assert.deepEqual(call.input.outputs, { choice: 'new_route', detail: expected });
+  }
+});
+
+test('one-at-a-time answers still work, and /respond H1 can carry the answers', async t => {
+  const requiredOutputs = [
+    { name: 'choice', type: 'enum', required: true, options: ['a1', 'b1'] },
+    { name: 'detail', type: 'text', required: true },
+  ];
+  let f = fixture(t, { requiredOutputs }), service = f.make();
+  await service.handle(f.msg('/human')); await service.handle(f.msg('/human H1 填写'));
+  await service.handle(f.msg('b1'));
+  assert.match(f.replies.at(-1).text, /^填写 H1 · detail\n直接回复内容即可。$/);
+  await service.handle(f.msg('c；d')); await service.handle(f.msg('1'));
+  assert.deepEqual(f.calls.find(c => c.name === 'human_task.complete').input.outputs, { choice: 'b1', detail: 'c；d' });
+
+  f = fixture(t, { requiredOutputs }); service = f.make();
+  await service.handle(f.msg('/human'));
+  await service.handle(f.msg('/human H1 b1 要稳定'));
+  assert.match(f.replies.at(-1).text, /回执摘要 H1：choice=b1；detail=要稳定/);
+  await service.handle(f.msg('/human H1 x1 要稳定'));
+  assert.match(f.replies.at(-1).text, /待提交|回执摘要|请回复/);
+  await service.handle(f.msg('重填')); await service.handle(f.msg('c1\n要稳定'));
+  assert.match(f.replies.at(-1).text, /choice：请选择：A\. a1 \/ B\. b1\n（发“退出填写”可保留草稿退出）/);
+  assert.equal(parseAgentTrigger({ commandText: '/response H9', fromUserId: 'u' }, {}).action, 'human');
+});

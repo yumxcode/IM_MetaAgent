@@ -22,7 +22,8 @@ export function parseAgentTrigger(msg, cfg = {}) {
   const hasMedia = Boolean(msg.mediaPath || msg.mediaItem);
   if (/^\/notify(?:\s|$)/i.test(own)) return { action: 'notification', prompt: own.replace(/^\/notify\s*/i, '') };
   if (/^\/(?:pending|human)$/i.test(own)) return { action: 'human', prompt: 'help' };
-  if (/^\/respond\s+\S/i.test(own)) return { action: 'human', prompt: own.replace(/^\/respond\s+/i, '') };
+  // "/response" is a common slip for "/respond".
+  if (/^\/respon(?:d|se)\s+\S/i.test(own)) return { action: 'human', prompt: own.replace(/^\/respon(?:d|se)\s+/i, '') };
   if (/^(?:\/new|\/clear|--clear)$/i.test(own)) return { action: 'talk', prompt: '--clear' };
   if (/^\/tasks$/i.test(own)) return { action: 'tasks', prompt: 'im' };
   let m = /^\/tasks\s+([\s\S]+)$/i.exec(own);

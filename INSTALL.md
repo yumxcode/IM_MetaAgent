@@ -1,3 +1,9 @@
+> 1.6.5（24×7 稳定性与长任务体验优化）：取消 `/auto` 默认 2 小时硬时限（恢复默认不限时 `META_AGENT_TIMEOUT_MS=0`，由 runtime 及 timer park 控制）；修复常驻助手 `TalkHost` 休眠唤醒/时钟跳变误杀、增加崩溃后主动重启与熔断冷却自动恢复；修复优雅停机超时竞态（防止 `meta-agent serve` 孤儿进程与状态未刷盘）；文本发件超时放宽至 15 秒并加入业务错误死信上限与告警队列持久化；优化带时区 cron 计算消除事件循环阻塞；人工工单解耦后台轮询、接入统一 `outbox`（遵守免打扰与升级告警）并增加每日保留清理；修复任务确认卡片空候选多出一行 `0` 与长目标 URL 中途静默截断问题，超时通知附带耗时、最后工具和续跑指引。升级包只包含 IM。
+
+> 1.6.4 已与 meta-agent runtime 0.16.2 联测。修复任务回执、会话恢复、聊天费用结算、挂起提示及决策轮次核验。“帮我记一个想法，内容”现在直接保存到想法本。升级包只包含 IM。
+
+> 1.6.3 优化了长期在线运行时的消息重试、任务归档、附件暂存和空闲轮询。默认每个 UTC 自然日的模型额度为 30 美元，队列上限为 100，Auto 单轮时限为 2 小时。可在微信发送 `/tasks budget` 查看当前用量。
+
 > 1.6.2 新增默认开启的微信想法本，支持“记个想法：内容”“想法本”“删除想法 I1”。本版也修复了收件落盘、附件重试和清理、分段提醒计时及 macOS 工作目录别名处理。
 
 > 1.6.1 升级说明（sapiens 人工协作）：助理按任务描述判断用 auto 还是 sapiens，写在【P·确认】卡片的“模式”一行；回复“确认”按卡片模式开始，回复“改用 auto”或“改用 sapiens”换模式并直接开始。交给任务的只有确认的目标，工单发不发、发什么由 sapiens 执行时自己决定。人工工单未开启（`META_AGENT_HUMAN_ENABLED`）时一律 auto，卡片不显示“改用”。未回填的人工工单（H）列在“看板”和每日提醒的“人工工单（等你回填）”里，标明待处理 / 已接单待回填 / 填写中、哪个任务在等你、3 天内过期；只开人工工单时也可以发“看板”。没有待办时每日提醒不再附“完成 T1”提示。要用人工协作：`shared/.env` 设 `META_AGENT_HUMAN_ENABLED=true`，**runtime 升级到 ≥ 0.14.10**（回执送回会话、结束前检查未回工单、完成后撤回剩余工单），并保持 `meta-agent tasks --manage`（或 auto-scheduler）常驻，回执后会话才会续跑。其他用途 runtime 要求不变（≥ 0.14.6）；无状态迁移。
@@ -30,7 +36,7 @@
 
 > 1.2.0 升级要求：先构建含 `@meta-agent/runtime/im` 契约 v1 的 runtime。设置 `META_AGENT_RUNTIME_DIR=/absolute/path/to/meta_agent_runtime`，或升级独立安装并确保 CLI 与公开接口来自同一构建。微信先单独发送 `/tasks`、`/human`、`/talk` 或 `/auto` 进入模式，随后直接发内容，单独发送对应 `xxx/` 退出。旧入口不再触发，旧资料保留。详见 [P0 说明](docs/p0-personal-agent.md)。
 
-# IM_MetaAgent 1.6.2 远端安装与更新
+# IM_MetaAgent 1.6.5 远端安装与更新
 
 本发布包只包含 IM_MetaAgent：独立微信接入层、桥接入口、测试、部署脚本及腾讯官方参考代码（插件 2.4.9 / 安装器 2.1.4）。不包含 meta-agent runtime、依赖目录、本机配置、微信凭据、任务数据或日志；安装脚本不会安装或更新 runtime。
 
@@ -50,12 +56,12 @@ Node.js 20.18 及以上可安装并运行独立 IM 接入层。微信收发、�
 
 ## 首次安装
 
-将 `im-metaagent-1.6.2.tar.gz` 和 `im-metaagent-1.6.2.sha256` 上传到服务器同一目录，以运行任务的普通用户执行：
+将 `im-metaagent-1.6.5.tar.gz` 和 `im-metaagent-1.6.5.sha256` 上传到服务器同一目录，以运行任务的普通用户执行：
 
 ```bash
-sha256sum -c im-metaagent-1.6.2.sha256
-tar -xzf im-metaagent-1.6.2.tar.gz
-cd im-metaagent-1.6.2
+sha256sum -c im-metaagent-1.6.5.sha256
+tar -xzf im-metaagent-1.6.5.tar.gz
+cd im-metaagent-1.6.5
 node scripts/install-release.mjs "$HOME/apps/IM_MetaAgent" --no-service
 ```
 
@@ -94,7 +100,7 @@ sudo systemctl status im-metaagent
 本地发布包也可以全局安装；使用包内入口文件启动：
 
 ```bash
-npm install -g ./im-metaagent-1.6.2.tar.gz
+npm install -g ./im-metaagent-1.6.5.tar.gz
 IM_APP="$(npm root -g)/im-metaagent"
 mkdir -p "$HOME/im-metaagent"
 cd "$HOME/im-metaagent"
@@ -113,10 +119,10 @@ node "$IM_APP/weixin-meta-agent.mjs"
 上传新发布包及校验文件，校验、解压后从新解压目录运行同一个安装器，目标目录始终保持一致：
 
 ```bash
-# 以 1.6.2 为例；后续替换成新版本的文件名和目录名
-sha256sum -c im-metaagent-1.6.2.sha256
-tar -xzf im-metaagent-1.6.2.tar.gz
-cd im-metaagent-1.6.2
+# 以 1.6.5 为例；后续替换成新版本的文件名和目录名
+sha256sum -c im-metaagent-1.6.5.sha256
+tar -xzf im-metaagent-1.6.5.tar.gz
+cd im-metaagent-1.6.5
 node scripts/install-release.mjs "$HOME/apps/IM_MetaAgent" --service
 ```
 
@@ -134,13 +140,13 @@ node scripts/install-release.mjs "$HOME/apps/IM_MetaAgent" --service
 
 用运行 IM 的普通用户登录。以下命令假定安装目录是 `~/apps/IM_MetaAgent`。升级时沿用原目标、系统用户和状态目录。通过 SSH 部署用户级 LaunchAgent 时，该用户须已登录 Mac 的图形桌面。持续接收消息需要 Mac 保持唤醒和联网。
 
-1. 将 `im-metaagent-1.6.2.tar.gz` 和 `im-metaagent-1.6.2.sha256` 上传到远端用户家目录。在远端运行：
+1. 将 `im-metaagent-1.6.5.tar.gz` 和 `im-metaagent-1.6.5.sha256` 上传到远端用户家目录。在远端运行：
 
 ```bash
 cd "$HOME" &&
-shasum -a 256 -c im-metaagent-1.6.2.sha256 &&
-tar -xzf im-metaagent-1.6.2.tar.gz &&
-node im-metaagent-1.6.2/scripts/install-release.mjs "$HOME/apps/IM_MetaAgent" --no-service
+shasum -a 256 -c im-metaagent-1.6.5.sha256 &&
+tar -xzf im-metaagent-1.6.5.tar.gz &&
+node im-metaagent-1.6.5/scripts/install-release.mjs "$HOME/apps/IM_MetaAgent" --no-service
 ```
 
 2. 首次部署需安装 Node ≥20.18、npm，配置远端的 meta-agent runtime 和模型凭据。在 `~/apps/IM_MetaAgent/shared/.env` 填写 `META_AGENT_RUNTIME_DIR`（远端已构建的 runtime 的绝对路径）和 `WEIXIN_ALLOW_FROM`（允许使用机器人的微信用户 ID）。进入 `current` 后运行 `npm run agent:check` 核对 runtime；尚无有效登录时运行 `npm run agent:login` 扫码。已有发布版升级会沿用共享配置和同一用户的登录状态。

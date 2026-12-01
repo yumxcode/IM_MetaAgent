@@ -21,7 +21,7 @@ export function ideaCommand(text) {
   const del = /^(?:删除|删掉|删)\s*(?:想法|idea)?\s*(I\d+)$/i.exec(raw);
   if (del) return { op: 'delete', id: del[1].toUpperCase() };
 
-  const add = /^(?:(?:帮我)?(?:记录|记下|记)(?:一下)?\s*(?:一个|个|一条|条)?\s*(?:想法|idea)(?=$|\s|[:：])\s*[:：]?|(?:想法|idea)\s*[:：])\s*([\s\S]*)$/i.exec(raw);
+  const add = /^(?:(?:帮我)?(?:记录|记下|记)(?:一下)?\s*(?:一个|个|一条|条)?\s*(?:想法|idea)(?=$|\s|[:：,，])\s*[:：,，]?|(?:想法|idea)\s*[:：])\s*([\s\S]*)$/i.exec(raw);
   if (!add) return null;
   return add[1] ? { op: 'add', body: add[1] } : { op: 'help' };
 }

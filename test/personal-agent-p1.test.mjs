@@ -394,3 +394,94 @@ test('a refused continuation preserves the original task result and execution', 
   assert.equal(f.launches.length, 1);
   assert.ok(outboxTexts(f.app).some(text => text.includes('此次请求未启动')));
 });
+
+test('flushOutbox uses 15s text timeout, dead-letters repeated business errors and expires ancient pending items', async t => {
+  const f = fixture(t, { cfg: { outboxMaxErrorAttempts: 3, outboxMaxAgeMs: 2 * DAY } });
+  const msg = f.msg('hello'), owner = identityOf(msg);
+  const timeouts = [];
+  f.app.bot.sendText = async opts => {
+    timeouts.push(opts.timeoutMs);
+    if (opts.text === 'bad-biz') throw Object.assign(new Error('WeixinApiError: errcode=40001'), { name: 'WeixinApiError', errcode: 40001 });
+    return { messageId: opts.clientId };
+  };
+  f.app.store.update(state => {
+    state.contacts[owner] = { token: 't' };
+    f.app.addReply(state, msg, 'bad-biz', 'biz', { fallbackAlert: true });
+    f.app.addReply(state, msg, 'ancient', 'old');
+  });
+  const ancientEntry = Object.values(f.app.store.state.outbox).find(o => o.text === 'ancient');
+  f.app.store.update(state => { state.outbox[ancientEntry.id].createdAt = f.time - 3 * DAY; });
+
+  for (let i = 0; i < 4; i++) {
+    await f.app.flushOutbox();
+    f.advance(6 * 60 * 1000);
+  }
+  const biz = Object.values(f.app.store.state.outbox).find(o => o.error?.includes('40001'));
+  assert.equal(timeouts[0], 15000);
+  assert.equal(biz.status, 'failed');
+  assert.equal(f.app.store.state.outbox[ancientEntry.id].status, 'failed');
+  assert.match(f.app.store.state.outbox[ancientEntry.id].error, /最大重试期限/);
+  assert.ok(f.alerts.some(a => /均被拒绝/.test(a.text)));
+  assert.equal(f.app.index.pendingOutbox.size, 0);
+});
+
+test('PersonalAgent.close is bounded and still closes DurableStore when an in-flight flag is stuck', async t => {
+  const f = fixture(t);
+  f.app.sending = true;
+  const started = Date.now();
+  await f.app.close({ drainTimeoutMs: 50 });
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(f.app.store.closed, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'consumer.lock')), false);
+});
+
+test('humanBot routes unsolicited human tickets through unified outbox with quiet hours and fallback alerts', async t => {
+  const f = fixture(t);
+  const { createHumanTasks } = await import('../src/human-tasks.mjs');
+  const humanDir = path.join(f.root, 'human');
+  const task = { taskId: 'ht-aaaaaaaaaaaaaaaa', workspace: f.root, sessionId: 's1', title: '现场确认', why: '核对',
+    steps: ['查看仪表'], safety: [], requiredOutputs: [{ name: 'ok', type: 'bool', required: true }],
+    status: 'pending', deliveries: [], priority: 'high', waitMode: 'blocking', deadlineAt: f.time + DAY };
+  const api = async (name, input) => {
+    if (name === 'human_task.events') return { data: { events: [], nextCursor: 0 } };
+    if (name === 'human_task.list') return { data: { tasks: [task] }, page: { cursor: null } };
+    if (name === 'human_task.inspect') return { data: { task, inbox: path.join(f.root, 'inbox') } };
+    if (name === 'human_task.deliver') { task.status = 'delivered'; task.deliveries.push(input); return { data: { task } }; }
+    return { data: { task } };
+  };
+  const human = createHumanTasks({ bot: f.app.humanBot(), stateDir: humanDir, api, now: () => f.time, log: { warn() {} } });
+  t.after(() => human.close());
+  f.app.setHumanTasks(human);
+  f.app.accept(f.msg('/notify mute')); await f.app.tick(); await f.app.flushOutbox();
+  const before = f.sent.length;
+  await human.tick();
+  await f.app.flushOutbox();
+  assert.equal(f.sent.length, before, 'muted owner defers unsolicited human ticket push');
+  assert.equal(task.status, 'delivered', 'ticket is durably queued in outbox and registered once');
+
+  // Unmuting delivers the deferred ticket through the unified outbox.
+  f.app.accept(f.msg('/notify unmute')); await f.app.tick(); await f.app.flushOutbox();
+  assert.ok(f.sent.some(m => m.text.includes('现场确认')));
+});
+
+test('auto has no default hard timeout and timeout notices report duration, last tool and resume hint', async t => {
+  const { loadConfig } = await import('../weixin-meta-agent.mjs');
+  assert.equal(loadConfig({}).timeoutMs, 0);
+  assert.equal(loadConfig({ META_AGENT_TIMEOUT_MS: '60000' }).timeoutMs, 60000);
+
+  const f = fixture(t);
+  f.app.accept(f.msg('/auto 跑一个长任务')); await f.app.tick();
+  const started = f.time;
+  f.advance(2 * 60 * 60 * 1000);
+  f.finish(0, {
+    ok: false, isError: true, subtype: 'timeout', text: '', sessionId: 'sess-a1',
+    durationMs: 2 * 60 * 60 * 1000, timeoutMs: 2 * 60 * 60 * 1000,
+    lastToolName: 'bash', lastEventAt: started + 60 * 60 * 1000, eventCount: 12,
+  });
+  await f.app.tick(); await f.app.flushOutbox();
+  const notice = f.sent.find(m => m.text.includes('A1 本轮未完成'));
+  assert.ok(notice);
+  assert.match(notice.text, /已运行 2 小时，配置时限 2 小时/);
+  assert.match(notice.text, /终止前最后工具：bash（此前已静默 1 小时）/);
+  assert.match(notice.text, /\/auto --continue A1/);
+});
